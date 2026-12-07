@@ -1,0 +1,22 @@
+{
+  "name": "microscope-object-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Single-machine HTTP object store with resumable multipart uploads, versioning and online space reclamation",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "dev": "node --experimental-strip-types src/server.ts",
+    "pretest": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:data": "node scripts/generate-fixture-data.mjs",
+    "check:e2e": "node scripts/e2e-check.mjs",
+    "clean": "rm -rf dist data"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^3.0.0"
+  }
+}

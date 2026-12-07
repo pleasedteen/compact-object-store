@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/
+*.log
+# Regenerable fixture payloads (run `npm run test:data`)
+tests/fixtures/data/payloads/
+tests/fixtures/data/manifest.json
