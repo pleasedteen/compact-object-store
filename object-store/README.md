@@ -25,6 +25,20 @@ npm install
 npm test          # 自动先 tsc 构建，再跑全部测试，约 15–20 秒（要求 < 80 秒）
 ```
 
+针对“回收期间 `/stats` 与实际占用同一时刻对齐”的专项独立核对（一条命令，自动构建、
+起三个真实服务进程、在三个故障窗口内比对目录文件与 `/proc/<pid>/fd` 打开句柄的实际长度）：
+
+```bash
+npm run verify:stats
+# 等价于：npm run build && node scripts/verify-stats.mjs
+# 退出码 0 且打印 “VERIFY STATS OK ... checks=70 failures=0” 即全部通过
+```
+
+它逐字段核对三种暂停瞬间：段扩长后尚未刷盘（计入扩长后的长度）、临时清单写完尚未
+替换（`manifest.json` 与 `manifest.json.tmp` 两份都计）、旧段取消链接但下载仍暂停
+（仍打开的旧段按完整长度计入 `heldUnlinkedFiles`），并验证恢复后下载内容一致、旧段
+关闭后移出统计、删除后新下载仍 404。
+
 生成测试夹具数据（可选，测试本身不依赖磁盘夹具）：
 
 ```bash
@@ -172,6 +186,29 @@ GET /health  -> { "ok": true }
 `stats` 的口径与验收一致：**目录项已删除但仍被在途下载持有的文件，其字节和文件数都
 计入**（`heldUnlinkedFiles` 单独标出）。
 
+实现上，每次 `/stats` 在一个**同步快照**里完成全部测量（递归 `stat` 目录文件 + 对每个
+打开的段句柄 `fstat`），因此一次响应里的文件总数、总长度和各分项对应请求期间的同一
+时刻，且长度全部取自内核真实元数据而非缓存游标：
+
+- 分块写入已扩展段文件、但 `fsync` 尚未完成时，`stat/fstat` 已能看到扩长后的长度，
+  `segmentBytes` 按扩长后计入（不漏算）；
+- `manifest.json.tmp` 已写完并 fsync、但尚未 rename 替换 `manifest.json` 时，两份清单
+  同时计入 `fileCount` 与 `manifestBytes`（各自真实长度求和）；
+- 回收已取消旧段目录链接、而暂停的下载仍持有其 fd 时，该段通过句柄 `fstat` 按**完整
+  长度**计入 `segmentBytes` 与 `heldUnlinkedFiles`；句柄关闭后即从快照消失；
+- 目录扫描对 `readdir` 与 `stat` 之间被 rename/unlink 消失的条目按“该瞬间不存在”处理
+  （跳过 ENOENT），回收并发下 `/stats` 不再返回 500；
+- 打开句柄按 `(dev, ino)` 与目录扫描结果对账：inode 仍在目录中只计一次，无对应目录
+  项的才计为 held-unlinked，避免竞态下重复计数。
+
+字段含义保持不变：`fileCount` = 目录内常规文件数 + 仍打开的已取消链接段数；
+`manifestBytes` = 所有 `manifest*` 文件（含 `.tmp`）的实际长度之和；
+`segmentBytes` = 目录内 `segments/seg-*.dat` 实际长度 + held-unlinked 段句柄长度；
+`totalBytes` = `segmentBytes + manifestBytes`。
+
+上述三个窗口由 `npm run verify:stats` 用独立于服务内部状态的目录/句柄测量逐字段核对，
+回归测试见 `tests/stats-accounting.test.ts`。
+
 ## 验收场景对应关系
 
 | 验收要求 | 覆盖测试 |
@@ -185,5 +222,6 @@ GET /health  -> { "ok": true }
 | 回收中暂停下载 + 暂停 1MiB 上传仍完成，且 ≤24MiB | `reclaim > completes reclamation while ...` |
 | 回收后逐字节一致、续传并发布 | `reclaim` + `crash` |
 | 回收期间强杀重启，续传（含回收中新确认字节）、版本读取、删除状态 | `crash > hard kill during reclamation` |
+| 回收三窗口 `/stats` 同刻准确（扩长未刷盘 / 双清单 / 未链接仍持有旧段）、无 500，关闭后移除且下载/删除语义不变 | `npm run verify:stats`（`scripts/verify-stats.mjs`）+ `stats-accounting.test.ts` |
 
 故障夹具（下载挂起门控、GC 延迟、SIGKILL）详见 `tests/fixtures/README.md`。

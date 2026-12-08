@@ -30,10 +30,30 @@ npm run test:data
   循环内部挂起，同时继续持有该下载引用到的段文件（保持 fd 打开）。
 - 通过 `POST /__fault/hold/resume?token=<token>` 放行，或
   `POST /__fault/hold/abort?token=<token>` 中止。
+- `GET /__fault/hold/status?token=<token>` 返回 `{"waiting": true|false}`，供测试
+  确定性地轮询“门控已挂起”的瞬间，无需固定 sleep。
 
 测试辅助 `StoreClient.pausedDownload(...)` 封装了上述流程，并保证恢复后拿到的内容与
-完整下载逐字节一致。`tests/setup.ts` 与派生服务的 `spawnServer` 都会设置
-`FAULT_INJECTION=1`。
+完整下载逐字节一致；其返回对象额外带出 `token` 以便轮询状态。`tests/setup.ts` 与派生
+服务的 `spawnServer` 都会设置 `FAULT_INJECTION=1`。
+
+### 2.1 `/stats` 三窗口门控（仅统计核对命令使用）
+
+`scripts/verify-stats.mjs`（`npm run verify:stats`）在三个精确窗口挂起操作，以便独立
+核对 `/stats` 与目录文件、打开句柄的实际长度：
+
+- `WRITE_EXTEND_HOLD_TOKEN=<token>`：在 `SegmentManager.writeAt` 中，分块字节已写入
+  （段文件在内核中已扩长，`stat/fstat` 可见新长度）之后、`fsync` 与缓存长度刷新之前
+  挂起一次（每进程至多一次）。用同一个 `/__fault/hold/resume?token=<token>` 放行。
+- `MANIFEST_RENAME_HOLD_TOKEN=<token>`：在 `Manifest.persist` 中，`manifest.json.tmp`
+  已写完、fsync、关闭之后，`rename` 覆盖 `manifest.json` 之前挂起一次；仅当旧
+  `manifest.json` 已存在（即这是一次替换而非首次创建）时触发，保证窗口内确有两份清单。
+- 场景“旧段已取消链接、下载仍暂停”直接复用上面的下载挂起门控 + 删除 + `POST /reclaim`
+  制造，不需要新的写入门控。
+
+核对脚本不读服务内部状态：目录侧用递归 `stat` 量所有常规文件，句柄侧扫描
+`/proc/<server-pid>/fd` 中指向 `<dataDir>/segments/seg-*.dat (deleted)` 的 fd 并
+`stat('/proc/<pid>/fd/<n>')` 取打开 inode 的真实长度，再与 `/stats` 的五个字段逐一对账。
 
 ## 3. 回收延迟与强杀
 

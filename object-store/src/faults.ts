@@ -81,3 +81,47 @@ export function abortHold(token: string): boolean {
   g.abort();
   return true;
 }
+
+/** True while a server-side gate with this token is parked (test polling). */
+export function isHoldWaiting(token: string): boolean {
+  return gates.has(token);
+}
+
+// --- one-shot transition windows used by the stats verification command ------
+//
+// These gates widen the exact moments the accounting contract is about, so a
+// test can call GET /stats while the operation is suspended and then release
+// it through the same /__fault/hold/resume route. Each fires at most once per
+// server process; both are no-ops unless FAULT_INJECTION=1 and the matching
+// token environment variable is set.
+
+let writeExtendConsumed = false;
+
+/**
+ * Pause SegmentManager.writeAt after the chunk bytes have been written (the
+ * segment file is already extended in the kernel, st_size/fstat see the new
+ * length) but before fsync and before the cached length is refreshed.
+ * Armed with WRITE_EXTEND_HOLD_TOKEN=<token>.
+ */
+export async function maybeWriteExtendHold(): Promise<void> {
+  const token = process.env.WRITE_EXTEND_HOLD_TOKEN;
+  if (!faultInjectionEnabled() || !token || writeExtendConsumed) return;
+  writeExtendConsumed = true;
+  await gate(token).promise;
+}
+
+let manifestRenameConsumed = false;
+
+/**
+ * Pause Manifest.persist after manifest.json.tmp has been fully written,
+ * fsynced and closed but before the atomic rename replaces manifest.json.
+ * `replacingExisting` is true when manifest.json is already present, so the
+ * parked instant genuinely contains two manifest files.
+ * Armed with MANIFEST_RENAME_HOLD_TOKEN=<token>.
+ */
+export async function maybeManifestRenameHold(replacingExisting: boolean): Promise<void> {
+  const token = process.env.MANIFEST_RENAME_HOLD_TOKEN;
+  if (!faultInjectionEnabled() || !token || manifestRenameConsumed || !replacingExisting) return;
+  manifestRenameConsumed = true;
+  await gate(token).promise;
+}

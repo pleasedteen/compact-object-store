@@ -152,9 +152,9 @@ export class StoreClient {
     let got = 0;
     let readyResolved = false;
     let incoming: http.IncomingMessage | undefined;
-    let resolveReady: (c: { first: Buffer; resume: () => Promise<Buffer>; abort: () => Promise<void> }) => void;
+    let resolveReady: (c: { first: Buffer; token: string; resume: () => Promise<Buffer>; abort: () => Promise<void> }) => void;
     let rejectReady: (e: Error) => void;
-    const ready = new Promise<{ first: Buffer; resume: () => Promise<Buffer>; abort: () => Promise<void> }>((res, rej) => {
+    const ready = new Promise<{ first: Buffer; token: string; resume: () => Promise<Buffer>; abort: () => Promise<void> }>((res, rej) => {
       resolveReady = res;
       rejectReady = rej;
     });
@@ -196,6 +196,7 @@ export class StoreClient {
         incoming.pause();
         resolveReady({
           first: Buffer.concat(firstParts),
+          token,
           resume: () =>
             new Promise<Buffer>((res2, rej2) => {
               const stream = incoming!;

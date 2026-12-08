@@ -1,7 +1,7 @@
 import http from "node:http";
 import { AddressInfo } from "node:net";
 import { URL } from "node:url";
-import { abortHold, faultInjectionEnabled, maybeHold, resumeHold } from "./faults.js";
+import { abortHold, faultInjectionEnabled, isHoldWaiting, maybeHold, resumeHold } from "./faults.js";
 import {
   BadRequestError,
   ConflictError,
@@ -172,6 +172,14 @@ async function handle(store: ObjectStore, req: http.IncomingMessage, res: http.S
     const token = url.searchParams.get("token") ?? "";
     const ok = fm[1] === "resume" ? resumeHold(token) : abortHold(token);
     sendJson(res, ok ? 200 : 404, { ok });
+    return;
+  }
+
+  // GET /__fault/hold/status?token=... -> { waiting } while a gate is parked
+  const sm = /^\/__fault\/hold\/status$/.exec(p);
+  if (sm && method === "GET" && faultInjectionEnabled()) {
+    const token = url.searchParams.get("token") ?? "";
+    sendJson(res, 200, { waiting: isHoldWaiting(token) });
     return;
   }
 

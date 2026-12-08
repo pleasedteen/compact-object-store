@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
+import * as fssync from "node:fs";
 import path from "node:path";
 import { Manifest } from "./manifest.js";
 import { SegmentManager } from "./segments.js";
@@ -511,36 +512,107 @@ export class ObjectStore {
 
   // ---- accounting --------------------------------------------------------
 
+  /**
+   * Space statistics for one instant.
+   *
+   * The whole measurement is a synchronous snapshot (recursive directory scan
+   * plus fstat of every open segment handle), so no state transition that the
+   * event loop can run (chunk extension, manifest temp->rename, segment
+   * unlink) can interleave inside the scan. Lengths come from the kernel
+   * (stat/fstat), never from cached cursors:
+   *  - a segment extended by a completed write but not yet fsynced already has
+   *    its grown st_size;
+   *  - manifest.json.tmp counted while it coexists with manifest.json (both
+   *    manifests);
+   *  - a segment whose directory entry was unlinked but is still held open by
+   *    a paused download is measured through its fd at its full length and is
+   *    counted as heldUnlinkedFiles; once the handle closes it vanishes from
+   *    the handle snapshot and from the totals.
+   * Handles whose (dev, ino) is still present in the directory scan are
+   * counted exactly once via the directory entry; inode identity makes the
+   * reconciliation immune to the unlink flag/stat race.
+   *
+   * Entries that disappear between readdir and stat (a rename/unlink racing
+   * the scan) are treated as absent at the snapshot instant instead of making
+   * the request fail with 500.
+   */
   async stats(): Promise<StoreStats> {
-    const { linked, heldUnlinked } = this.segments.spaceUsage();
+    const files = scanRegularFiles(this.dataDir);
+    const handles = this.segments.snapshotHandles();
+
+    const directoryInodes = new Set(files.map((f) => `${f.dev}:${f.ino}`));
     let manifestBytes = 0;
-    let extraFiles = 0;
-    const walk = async (dir: string): Promise<void> => {
-      const names = await fs.readdir(dir).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return [] as string[];
-        throw err;
-      });
-      for (const name of names) {
-        const full = path.join(dir, name);
-        const st = await fs.stat(full);
-        if (st.isDirectory()) await walk(full);
-        else {
-          extraFiles++;
-          if (name.startsWith("manifest")) manifestBytes += st.size;
-        }
+    let segmentDiskBytes = 0;
+    for (const f of files) {
+      if (f.name.startsWith("manifest")) {
+        // manifest.json and the durable-but-not-yet-renamed manifest.json.tmp
+        manifestBytes += f.size;
+      } else {
+        // Every other regular file in the layout is a dense segment file
+        // (segments/seg-<id>.dat), measured at its real on-disk length.
+        segmentDiskBytes += f.size;
       }
-    };
-    await walk(this.dataDir);
-    const segmentBytes = linked.reduce((a, x) => a + x.bytes, 0);
-    const heldBytes = heldUnlinked.reduce((a, x) => a + x.bytes, 0);
+    }
+
+    let heldUnlinkedFiles = 0;
+    let heldBytes = 0;
+    for (const h of handles) {
+      if (!directoryInodes.has(`${h.dev}:${h.ino}`)) {
+        heldUnlinkedFiles++;
+        heldBytes += h.bytes;
+      }
+    }
+
+    const segmentBytes = segmentDiskBytes + heldBytes;
     return {
-      fileCount: extraFiles + heldUnlinked.length,
-      totalBytes: segmentBytes + heldBytes + manifestBytes,
-      segmentBytes: segmentBytes + heldBytes,
+      fileCount: files.length + heldUnlinkedFiles,
+      totalBytes: segmentBytes + manifestBytes,
+      segmentBytes,
       manifestBytes,
-      heldUnlinkedFiles: heldUnlinked.length
+      heldUnlinkedFiles
     };
   }
+}
+
+interface DiskFileInfo {
+  name: string;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
+/** Recursively list regular files with their real stat lengths (sync snapshot). */
+function scanRegularFiles(root: string): DiskFileInfo[] {
+  const out: DiskFileInfo[] = [];
+  const walk = (dir: string): void => {
+    let entries: fssync.Dirent[];
+    try {
+      entries = fssync.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!ent.isFile()) continue; // no symlinks are ever created by this store
+      try {
+        const st = fssync.statSync(full);
+        if (st.isFile()) out.push({ name: ent.name, size: st.size, dev: st.dev, ino: st.ino });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT" || (err as NodeJS.ErrnoException).code === "ENOTDIR") {
+          // Renamed/unlinked between readdir and stat: gone at this instant.
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+  walk(root);
+  return out;
 }
 
 export function sha256(data: Buffer): string {

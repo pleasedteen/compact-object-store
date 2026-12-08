@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as fssync from "node:fs";
 import path from "node:path";
+import { maybeWriteExtendHold } from "./faults.js";
 import { CHUNK_SIZE, CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT } from "./types.js";
 
 interface OpenSeg {
@@ -174,6 +175,10 @@ export class SegmentManager {
   /**
    * Write one chunk with fsync so a confirmed ref is always backed by durable
    * bytes. Writes are serialised per segment by the store's write mutex.
+   *
+   * The fault gate (test only) parks after the bytes are written — at which
+   * point the kernel already reports the extended file length via stat/fstat —
+   * and before fsync, so /stats can be checked against the grown length.
    */
   async writeAt(id: number, slot: number, data: Buffer): Promise<void> {
     const seg = this.acquire(id);
@@ -185,24 +190,34 @@ export class SegmentManager {
         if (bytesWritten <= 0) throw new Error("short write");
         off += bytesWritten;
       }
-      await seg.handle.sync();
       seg.length = Math.max(seg.length, offset + data.length);
+      await maybeWriteExtendHold();
+      await seg.handle.sync();
     } finally {
       this.release(id);
     }
   }
 
-  /** Space accounting: linked files at their real length, held-unlinked at full size. */
-  spaceUsage(): { linked: Array<{ id: number; bytes: number }>; heldUnlinked: Array<{ id: number; bytes: number }> } {
-    const linked: Array<{ id: number; bytes: number }> = [];
-    const heldUnlinked: Array<{ id: number; bytes: number }> = [];
+  /**
+   * Lock-free accounting snapshot taken from the real kernel inode metadata.
+   * `fstat` on the open handle reports the true current length even when the
+   * write that extended the file has not yet been fsynced, and keeps working
+   * after the directory entry was unlinked while the handle stays open.
+   * dev/ino identity lets the store reconcile each handle against the
+   * directory scan (same inode => already counted as a directory file; no
+   * matching directory inode => an unlinked-but-held segment).
+   */
+  snapshotHandles(): Array<{ id: number; bytes: number; dev: number; ino: number }> {
+    const out: Array<{ id: number; bytes: number; dev: number; ino: number }> = [];
     for (const seg of this.segs.values()) {
-      if (seg.unlinked) heldUnlinked.push({ id: seg.id, bytes: seg.length });
-      else linked.push({ id: seg.id, bytes: seg.length });
+      try {
+        const st = fssync.fstatSync(seg.handle.fd);
+        out.push({ id: seg.id, bytes: st.size, dev: st.dev, ino: st.ino });
+      } catch {
+        // The handle is mid-close during shutdown; it no longer occupies space.
+      }
     }
-    linked.sort((a, b) => a.id - b.id);
-    heldUnlinked.sort((a, b) => a.id - b.id);
-    return { linked, heldUnlinked };
+    return out;
   }
 
   /** Reconcile after restart: remove segment files that the manifest no longer knows. */

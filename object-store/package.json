@@ -10,6 +10,7 @@
     "dev": "node --experimental-strip-types src/server.ts",
     "pretest": "tsc -p tsconfig.json",
     "test": "vitest run",
+    "verify:stats": "npm run build && node scripts/verify-stats.mjs",
     "test:data": "node scripts/generate-fixture-data.mjs",
     "check:e2e": "node scripts/e2e-check.mjs",
     "clean": "rm -rf dist data"

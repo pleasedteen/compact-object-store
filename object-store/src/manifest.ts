@@ -1,6 +1,7 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, existsSync } from "node:fs";
 import path from "node:path";
 import { fsyncDir } from "./segments.js";
+import { maybeManifestRenameHold } from "./faults.js";
 import type { GcState, ManifestData, UploadRec, VersionRec } from "./types.js";
 
 /**
@@ -124,6 +125,10 @@ export class Manifest {
     } finally {
       await handle.close();
     }
+    // Test-only window: the new manifest is fully durable as manifest.json.tmp
+    // while the previous manifest.json is still in place. Pause here so
+    // /stats can observe both files at their real lengths before the rename.
+    await maybeManifestRenameHold(existsSync(this.path));
     await fs.rename(this.tmpPath, this.path);
     await fsyncDir(this.dir);
   }
