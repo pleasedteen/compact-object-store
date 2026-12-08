@@ -8,7 +8,7 @@ interface OpenSeg {
   id: number;
   path: string;
   handle: FileHandle;
-  /** next free slot index */
+  /** next free slot index (fixed-slot chunk segments only) */
   allocCursor: number;
   /** number of slots this segment can hold (16 for normal, 8 for GC-built) */
   capacity: number;
@@ -18,6 +18,18 @@ interface OpenSeg {
   holders: number;
   /** current file length in bytes */
   length: number;
+  /** storage layout: fixed 256 KiB slots or densely packed byte extents */
+  kind: "chunks" | "bytes";
+  /** next dense byte position (byte-packed segments only) */
+  byteCursor: number;
+  /** maximum dense bytes this segment may hold (byte-packed only) */
+  byteCapacity: number;
+  /**
+   * True while an active GC cycle is filling this destination segment. Normal
+   * allocation skips it so a concurrent upload cannot claim a slot/extent the
+   * GC cursor is about to write; cleared once the cycle switches the manifest.
+   */
+  gcOwned: boolean;
 }
 
 /**
@@ -51,7 +63,34 @@ export class SegmentManager {
       capacity,
       unlinked: false,
       holders: 0,
-      length: st.size
+      length: st.size,
+      kind: "chunks",
+      byteCursor: 0,
+      byteCapacity: 0,
+      gcOwned: false
+    });
+  }
+
+  /** Open an existing dense byte-packed segment (after restart). */
+  async openExistingByte(id: number, capacityBytes: number): Promise<void> {
+    const p = this.segPath(id);
+    const handle = await fs.open(p, "r+");
+    const st = await handle.stat();
+    this.segs.set(id, {
+      id,
+      path: p,
+      handle,
+      allocCursor: 0,
+      capacity: 0,
+      unlinked: false,
+      holders: 0,
+      length: st.size,
+      kind: "bytes",
+      // Extents are allocated densely and every confirmed extent is fully
+      // written, so the file length is the durable allocation cursor.
+      byteCursor: st.size,
+      byteCapacity: capacityBytes,
+      gcOwned: false
     });
   }
 
@@ -67,7 +106,33 @@ export class SegmentManager {
       capacity,
       unlinked: false,
       holders: 0,
-      length: 0
+      length: 0,
+      kind: "chunks",
+      byteCursor: 0,
+      byteCapacity: 0,
+      gcOwned: false
+    };
+    this.segs.set(id, seg);
+    return seg;
+  }
+
+  /** Create a fresh densely byte-packed segment for interval overlays. */
+  async createByte(id: number, capacityBytes: number): Promise<OpenSeg> {
+    const p = this.segPath(id);
+    const handle = await fs.open(p, "w+");
+    const seg: OpenSeg = {
+      id,
+      path: p,
+      handle,
+      allocCursor: 0,
+      capacity: 0,
+      unlinked: false,
+      holders: 0,
+      length: 0,
+      kind: "bytes",
+      byteCursor: 0,
+      byteCapacity: capacityBytes,
+      gcOwned: false
     };
     this.segs.set(id, seg);
     return seg;
@@ -77,9 +142,29 @@ export class SegmentManager {
     return this.create(id);
   }
 
+  /** Create a fresh densely byte-packed segment for interval overlays. */
+  async addByteSegment(id: number, capacityBytes: number): Promise<OpenSeg> {
+    return this.createByte(id, capacityBytes);
+  }
+
   /** Create a compacted (smaller) segment used as a GC destination. */
   async addGcSegment(id: number): Promise<OpenSeg> {
-    return this.create(id, GC_CHUNKS_PER_SEGMENT);
+    const seg = await this.create(id, GC_CHUNKS_PER_SEGMENT);
+    seg.gcOwned = true;
+    return seg;
+  }
+
+  /** Create a compacted byte-packed segment used as a GC interval destination. */
+  async addGcByteSegment(id: number, capacityBytes: number): Promise<OpenSeg> {
+    const seg = await this.createByte(id, capacityBytes);
+    seg.gcOwned = true;
+    return seg;
+  }
+
+  /** Release the GC allocation guard once a cycle has switched (or aborted). */
+  clearGcOwnership(id: number): void {
+    const seg = this.segs.get(id);
+    if (seg) seg.gcOwned = false;
   }
 
   get(id: number): OpenSeg {
@@ -100,7 +185,7 @@ export class SegmentManager {
   allocate(): { seg: OpenSeg; slot: number } {
     let seg: OpenSeg | undefined;
     for (const s of this.segs.values()) {
-      if (!s.unlinked && s.allocCursor < s.capacity) {
+      if (!s.unlinked && !s.gcOwned && s.allocCursor < s.capacity) {
         seg = s;
         break;
       }
@@ -114,6 +199,68 @@ export class SegmentManager {
   markUsed(id: number, slot: number): void {
     const seg = this.get(id);
     seg.allocCursor = Math.max(seg.allocCursor, slot + 1);
+  }
+
+  /**
+   * Allocate a dense byte extent in a linked byte-packed segment. Returns the
+   * segment and exact byte position, or null when no existing segment has room
+   * (the caller creates a new one). Allocation advances the cursor immediately
+   * so concurrent callers inside the store lock never claim the same bytes.
+   */
+  allocateBytes(len: number): { seg: OpenSeg; pos: number } | null {
+    for (const s of this.segs.values()) {
+      if (s.kind === "bytes" && !s.unlinked && !s.gcOwned && s.byteCursor + len <= s.byteCapacity) {
+        const pos = s.byteCursor;
+        s.byteCursor += len;
+        return { seg: s, pos };
+      }
+    }
+    return null;
+  }
+
+  /** Record that GC wrote a dense byte extent, syncing the byte allocation cursor. */
+  markByteUsed(id: number, endPos: number): void {
+    const seg = this.get(id);
+    seg.byteCursor = Math.max(seg.byteCursor, endPos);
+  }
+
+  /** Write one dense byte extent with fsync (interval overlays). */
+  async writeBytesAt(id: number, pos: number, data: Buffer): Promise<void> {
+    const seg = this.acquire(id);
+    try {
+      let off = 0;
+      while (off < data.length) {
+        const { bytesWritten } = await seg.handle.write(data, off, data.length - off, pos + off);
+        if (bytesWritten <= 0) throw new Error("short write");
+        off += bytesWritten;
+      }
+      await seg.handle.sync();
+      seg.length = Math.max(seg.length, pos + data.length);
+    } finally {
+      this.release(id);
+    }
+  }
+
+  /** Read a dense byte extent (used by GC copy). Acquires/releases its hold. */
+  async readBytesAt(id: number, pos: number, len: number): Promise<Buffer> {
+    const seg = this.acquire(id);
+    try {
+      return await this.readHeldBytes(seg, pos, len);
+    } finally {
+      this.release(id);
+    }
+  }
+
+  /** Read an arbitrary byte extent from a segment the caller already holds. */
+  async readHeldBytes(seg: OpenSeg, pos: number, len: number): Promise<Buffer> {
+    const buf = Buffer.allocUnsafe(len);
+    let off = 0;
+    while (off < len) {
+      const { bytesRead } = await seg.handle.read(buf, off, len - off, pos + off);
+      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} at byte ${pos}`);
+      off += bytesRead;
+    }
+    return buf;
   }
 
   acquire(id: number): OpenSeg {

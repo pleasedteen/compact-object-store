@@ -57,6 +57,27 @@ export class StoreClient {
     return r.body;
   }
 
+  /** Start a derived upload anchored at an already published base version. */
+  async createDerivedUpload(objectId: string, baseVersion: number) {
+    const r = await this.request<{
+      uploadId: string;
+      version: number;
+      baseVersion: number;
+      objectId: string;
+      size: number;
+      totalChunks: number;
+      chunkSize: number;
+      derived: true;
+    }>(
+      "POST",
+      `/objects/${encodeURIComponent(objectId)}/derived-uploads`,
+      JSON.stringify({ baseVersion }),
+      { "content-type": "application/json" }
+    );
+    if (r.status !== 201) throw new Error(`createDerivedUpload failed ${r.status}: ${r.raw.toString()}`);
+    return r.body;
+  }
+
   async status(uploadId: string) {
     const r = await this.request<{
       uploadId: string;
@@ -66,6 +87,10 @@ export class StoreClient {
       confirmedBytes: number;
       confirmedIndices: number[];
       complete: boolean;
+      derived?: boolean;
+      baseVersion?: number;
+      intervals?: Array<{ offset: number; len: number; sha: string }>;
+      confirmedIntervalBytes?: number;
     }>("GET", `/uploads/${uploadId}`);
     if (r.status !== 200) throw new Error(`status failed ${r.status}: ${r.raw.toString()}`);
     return r.body;
@@ -75,6 +100,17 @@ export class StoreClient {
     const r = await this.request<{ index: number; sha: string; duplicated: boolean }>(
       "PUT",
       `/uploads/${uploadId}/chunks/${index}`,
+      data,
+      { "content-type": "application/octet-stream" }
+    );
+    return r;
+  }
+
+  /** Submit one overwritten byte interval of a derived upload. */
+  async putInterval(uploadId: string, offset: number, data: Buffer, pathKind: "intervals" | "ranges" | "bytes" = "intervals") {
+    const r = await this.request<{ offset: number; len: number; sha: string; duplicated: boolean }>(
+      "PUT",
+      `/uploads/${uploadId}/${pathKind}/${offset}`,
       data,
       { "content-type": "application/octet-stream" }
     );
@@ -100,7 +136,7 @@ export class StoreClient {
   }
 
   async reclaim() {
-    const r = await this.request<{ movedChunks: number; unlinkedSegments: number[] }>("POST", "/reclaim");
+    const r = await this.request<{ movedChunks: number; movedIntervals?: number; unlinkedSegments: number[] }>("POST", "/reclaim");
     if (r.status !== 200) throw new Error(`reclaim failed ${r.status}: ${r.raw.toString()}`);
     return r.body;
   }

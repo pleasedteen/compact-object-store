@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fsyncDir } from "./segments.js";
-import type { GcState, ManifestData, UploadRec, VersionRec } from "./types.js";
+import { intervalKey, type GcState, type ManifestData, type UploadRec, type VersionRec } from "./types.js";
 
 /**
  * manifest.json is the single source of truth. Every state transition is made
@@ -28,6 +28,7 @@ export class Manifest {
       nextVersionSeq: 1,
       nextSegmentId: 1,
       liveSegments: [],
+      byteSegments: [],
       uploads: [],
       versions: [],
       deletions: [],
@@ -40,6 +41,7 @@ export class Manifest {
     versions: Map<string, VersionRec>,
     deletions: Map<string, number>,
     liveSegments: number[],
+    byteSegments: number[],
     nextUploadSeq: number,
     nextVersionSeq: number,
     nextSegmentId: number,
@@ -51,6 +53,7 @@ export class Manifest {
       nextVersionSeq,
       nextSegmentId,
       liveSegments,
+      byteSegments,
       uploads: [...uploads.values()].map((u) => ({
         uploadId: u.uploadId,
         objectId: u.objectId,
@@ -58,7 +61,12 @@ export class Manifest {
         size: u.size,
         totalChunks: u.totalChunks,
         createdAt: u.createdAt,
-        chunks: [...u.chunks.entries()].sort((a, b) => a[0] - b[0])
+        derived: u.derived ?? false,
+        baseVersion: u.baseVersion,
+        baseChunks: u.baseChunks,
+        baseOverlays: u.baseOverlays,
+        chunks: [...u.chunks.entries()].sort((a, b) => a[0] - b[0]),
+        intervals: [...u.intervals.values()].sort((a, b) => a.offset - b.offset)
       })),
       versions: [...versions.values()],
       deletions: [...deletions.entries()].map(([key, deletedAt]) => {
@@ -83,7 +91,12 @@ export class Manifest {
         size: u.size,
         totalChunks: u.totalChunks,
         createdAt: u.createdAt,
-        chunks: new Map(u.chunks)
+        derived: u.derived ?? false,
+        baseVersion: u.baseVersion,
+        baseChunks: u.baseChunks ? u.baseChunks.map((r) => ({ ...r })) : undefined,
+        baseOverlays: u.baseOverlays ? u.baseOverlays.map((r) => ({ ...r })) : undefined,
+        chunks: new Map(u.chunks),
+        intervals: new Map((u.intervals ?? []).map((r) => [intervalKey(r.offset, r.len), r]))
       });
     }
     const versions = new Map<string, VersionRec>();

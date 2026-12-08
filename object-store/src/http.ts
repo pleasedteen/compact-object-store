@@ -41,6 +41,21 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
   });
 }
 
+async function readJsonBody(req: http.IncomingMessage, limit = 1 << 20): Promise<Record<string, unknown>> {
+  const body = await readBody(req, limit);
+  if (!body.length) return {};
+  try {
+    const parsed = JSON.parse(body.toString("utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new BadRequestError("request body must be a JSON object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof BadRequestError) throw err;
+    throw new BadRequestError("invalid JSON request body");
+  }
+}
+
 export async function startServer(dataDir: string, port = 0): Promise<RunningServer> {
   const store = new ObjectStore(dataDir);
   await store.open();
@@ -83,12 +98,33 @@ async function handle(store: ObjectStore, req: http.IncomingMessage, res: http.S
   const method = req.method ?? "GET";
 
   // POST /objects/:id/uploads
+  // A body of { "size": n } creates a whole-chunk upload; a body of
+  // { "baseVersion": v } creates a derived interval-overlay upload anchored at
+  // the published version v (the dedicated /derived-uploads route is the
+  // canonical form).
   let m = /^\/objects\/([^/]+)\/uploads$/.exec(p);
   if (m && method === "POST") {
-    const body = await readBody(req, 1 << 20);
-    const params = body.length ? (JSON.parse(body.toString("utf8")) as { size?: unknown }) : {};
+    const params = await readJsonBody(req);
+    const objectId = decodeURIComponent(m[1]!);
+    if (params.baseVersion !== undefined) {
+      const baseVersion = Number(params.baseVersion);
+      const result = await store.createDerivedUpload(objectId, baseVersion);
+      sendJson(res, 201, result);
+      return;
+    }
     const size = Number(params.size);
-    const result = await store.createUpload(decodeURIComponent(m[1]!), size);
+    const result = await store.createUpload(objectId, size);
+    sendJson(res, 201, result);
+    return;
+  }
+
+  // POST /objects/:id/derived-uploads  { "baseVersion": 1 }
+  // (short aliases /derived and /derivations accept the same body)
+  m = /^\/objects\/([^/]+)\/(?:derived-uploads|derivations|derived)$/.exec(p);
+  if (m && method === "POST") {
+    const params = await readJsonBody(req);
+    const baseVersion = Number(params.baseVersion);
+    const result = await store.createDerivedUpload(decodeURIComponent(m[1]!), baseVersion);
     sendJson(res, 201, result);
     return;
   }
@@ -105,6 +141,26 @@ async function handle(store: ObjectStore, req: http.IncomingMessage, res: http.S
   if (m && method === "PUT") {
     const data = await readBody(req, 512 * 1024 + 4096);
     const result = await store.putChunk(m[1]!, Number(m[2]), data);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  // PUT /uploads/:id/intervals/:offset  (aliases: /ranges/:offset, /bytes/:offset)
+  // Body is the raw bytes to overwrite at the global object offset.
+  m = /^\/uploads\/([^/]+)\/(?:intervals|ranges|bytes)\/(\d+)$/.exec(p);
+  if (m && method === "PUT") {
+    const data = await readBody(req, 64 * 1024 * 1024);
+    const result = await store.putInterval(m[1]!, Number(m[2]), data);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  // PUT /uploads/:id/intervals?offset=N  (query-offset variant of the above)
+  m = /^\/uploads\/([^/]+)\/intervals$/.exec(p);
+  if (m && method === "PUT") {
+    const offset = Number(url.searchParams.get("offset"));
+    const data = await readBody(req, 64 * 1024 * 1024);
+    const result = await store.putInterval(m[1]!, offset, data);
     sendJson(res, 200, result);
     return;
   }
