@@ -10,10 +10,16 @@ interface OpenSeg {
   handle: FileHandle;
   /** next free slot index */
   allocCursor: number;
-  /** number of slots this segment can hold (16 for normal, 8 for GC-built) */
+  /** number of slots this segment can hold (10 for normal, 8 for GC-built) */
   capacity: number;
   /** true once the directory entry has been removed; bytes still count while held */
   unlinked: boolean;
+  /**
+   * false while a segment must not receive newly uploaded chunks: GC
+   * destination segments (owned by the reclaimer's private cursor) and old
+   * segments pinned as reclamation sources (about to be unlinked).
+   */
+  allocatable: boolean;
   /** number of in-flight readers/writers keeping this file alive */
   holders: number;
   /** current file length in bytes */
@@ -21,10 +27,11 @@ interface OpenSeg {
 }
 
 /**
- * Owns every segment file descriptor. Segments are fixed-capacity (4 MiB);
- * chunk N of a segment lives at byte offset N*CHUNK_SIZE. A segment whose
- * directory entry has been removed stays fully readable until all holders
- * release it, and its bytes remain included in space accounting.
+ * Owns every segment file descriptor. Normal segments hold 10 chunks
+ * (2.5 MiB), GC destination segments 8 (2 MiB); chunk N of a segment lives at
+ * byte offset N*CHUNK_SIZE. A segment whose directory entry has been removed
+ * stays fully readable until all holders release it, and its bytes remain
+ * included in space accounting.
  */
 export class SegmentManager {
   private segs = new Map<number, OpenSeg>();
@@ -47,18 +54,23 @@ export class SegmentManager {
       id,
       path: p,
       handle,
-      allocCursor: Math.floor(st.size / CHUNK_SIZE),
+      // ceil, not floor: a short tail chunk still occupies its slot, so the
+      // allocator must never hand it out again and overwrite those bytes.
+      allocCursor: Math.ceil(st.size / CHUNK_SIZE),
       capacity,
       unlinked: false,
+      allocatable: true,
       holders: 0,
       length: st.size
     });
   }
 
   /** Create a fresh segment. It grows densely as slots are written. */
-  async create(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<OpenSeg> {
+  async create(id: number, capacity = CHUNKS_PER_SEGMENT, allocatable = true): Promise<OpenSeg> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "w+");
+    // Make the new directory entry durable before any manifest can reference it.
+    await fsyncDir(this.dir);
     const seg: OpenSeg = {
       id,
       path: p,
@@ -66,6 +78,7 @@ export class SegmentManager {
       allocCursor: 0,
       capacity,
       unlinked: false,
+      allocatable,
       holders: 0,
       length: 0
     };
@@ -79,7 +92,12 @@ export class SegmentManager {
 
   /** Create a compacted (smaller) segment used as a GC destination. */
   async addGcSegment(id: number): Promise<OpenSeg> {
-    return this.create(id, GC_CHUNKS_PER_SEGMENT);
+    return this.create(id, GC_CHUNKS_PER_SEGMENT, false);
+  }
+
+  /** Permit/forbid new chunk allocation into a segment (GC source pinning). */
+  setAllocatable(id: number, allocatable: boolean): void {
+    this.get(id).allocatable = allocatable;
   }
 
   get(id: number): OpenSeg {
@@ -96,11 +114,11 @@ export class SegmentManager {
     return [...this.segs.keys()].sort((a, b) => a - b);
   }
 
-  /** Allocate a free slot from a linked, non-full segment. */
+  /** Allocate a free slot from a linked, allocatable, non-full segment. */
   allocate(): { seg: OpenSeg; slot: number } {
     let seg: OpenSeg | undefined;
     for (const s of this.segs.values()) {
-      if (!s.unlinked && s.allocCursor < s.capacity) {
+      if (!s.unlinked && s.allocatable && s.allocCursor < s.capacity) {
         seg = s;
         break;
       }

@@ -48,8 +48,6 @@ export interface DownloadHandle {
   close(): void;
 }
 
-const locKey = (r: ChunkRef): string => `${r.seg}:${r.slot}`;
-
 export class ObjectStore {
   readonly dataDir: string;
   private readonly segDir: string;
@@ -110,7 +108,15 @@ export class ObjectStore {
 
       const known = new Set(loaded.liveSegments);
       for (const id of [...known].sort((a, b) => a - b)) {
-        await this.segments.openExisting(id);
+        try {
+          await this.segments.openExisting(id);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          // The segment was unlinked after the last manifest commit (a hard
+          // kill in that window). The commit removed every reference to it
+          // before the unlink, so nothing persisted can point at it: skip.
+          known.delete(id);
+        }
       }
       // Defensive: drop confirmed refs whose bytes cannot possibly be on disk
       // (a torn tail beyond the segment length). Normal fsync ordering prevents
@@ -118,7 +124,7 @@ export class ObjectStore {
       for (const u of this.uploads.values()) {
         for (const [idx, ref] of [...u.chunks]) {
           const seg = this.segments.has(ref.seg) ? this.segments.get(ref.seg) : undefined;
-          if (!seg || (ref.slot + 1) * CHUNK_SIZE > seg.length) u.chunks.delete(idx);
+          if (!seg || ref.slot * CHUNK_SIZE + ref.len > seg.length) u.chunks.delete(idx);
         }
       }
       await this.segments.removeUnknownFiles(known);
@@ -248,7 +254,7 @@ export class ObjectStore {
   private async ensureWritableSegment(): Promise<void> {
     for (const id of this.segments.liveIds()) {
       const s = this.segments.get(id);
-      if (!s.unlinked && s.allocCursor < s.capacity) return;
+      if (s.allocatable && !s.unlinked && s.allocCursor < s.capacity) return;
     }
     const id = this.nextSegmentId++;
     await this.segments.addNewSegment(id);
@@ -373,132 +379,158 @@ export class ObjectStore {
   }
 
   /**
-   * Online compaction.
-   *  Phase 1 (no global lock): snapshot every live chunk reference and copy the
-   *    reachable bytes into fresh densely packed segments. Concurrent uploads
-   *    and downloads keep working; newly confirmed chunks simply are not part
-   *    of the snapshot and stay where they are.
-   *  Phase 2 (short critical section): remap all references through the copy
-   *    map, persist the manifest atomically, then unlink the old segment files.
-   *    Files still held by in-flight downloads remain open and byte-identical
-   *    until those downloads finish; their length still counts against quota.
+   * Online compaction, committed source segment by source segment so the whole
+   * cycle never needs more than one destination segment of headroom (the
+   * 72 MiB / 32-file ceiling holds at every moment, not just at the end):
+   *
+   *  Snapshot (synchronous, hence atomic): group every live chunk reference by
+   *    its segment and pin any segment that has dead slots, so no new chunk is
+   *    allocated into a segment that is about to be reclaimed. GC destination
+   *    segments are never allocatable, so concurrent uploads can never collide
+   *    with the reclaimer's private write cursor.
+   *  Per segment: copy its still-live slots into fresh densely packed GC
+   *    segments (reads happen outside the lock; bytes at a confirmed location
+   *    are immutable), then in one critical section remap EVERY current
+   *    reference that points at a copied slot — including versions published
+   *    after the snapshot — persist the manifest, and only then unlink the old
+   *    file. A hard kill therefore always recovers to a consistent manifest:
+   *    references point either at the old file (still fully written) or at the
+   *    new one (bytes fsynced before the manifest commit).
+   *  Files still held by in-flight downloads stay open and byte-identical
+   *  until those downloads finish; their length keeps counting against quota.
    */
   async reclaim(onPhase?: (phase: string) => void): Promise<{ movedChunks: number; unlinkedSegments: number[] }> {
     if (this.gcRunning) throw new ConflictError("reclaim already running");
     this.gcRunning = true;
     try {
-      // ---- phase 1: snapshot + copy -------------------------------------
+      // ---- snapshot (synchronous: no request can interleave) --------------
       onPhase?.("snapshot");
-      interface SnapshotEntry {
-        ref: ChunkRef;
-        locate: () => ChunkRef | undefined;
-        apply: (newRef: ChunkRef) => void;
-      }
-      const entries: SnapshotEntry[] = [];
-      const oldSegIds = new Set<number>();
+      const liveBySeg = new Map<number, Array<{ slot: number; ref: ChunkRef }>>();
+      const note = (ref: ChunkRef): void => {
+        let arr = liveBySeg.get(ref.seg);
+        if (!arr) liveBySeg.set(ref.seg, (arr = []));
+        arr.push({ slot: ref.slot, ref });
+      };
+      for (const u of this.uploads.values()) for (const ref of u.chunks.values()) note(ref);
+      for (const v of this.versions.values()) for (const ref of v.chunks) note(ref);
+
+      // Only segments with dead slots are worth rewriting; a dense, fully
+      // referenced segment would occupy the same space after compaction.
+      const candidates: number[] = [];
       for (const id of this.segments.liveIds()) {
-        if (!this.segments.get(id).unlinked) oldSegIds.add(id);
-      }
-      for (const u of this.uploads.values()) {
-        for (const [index, ref] of u.chunks) {
-          entries.push({
-            ref,
-            locate: () => this.uploads.get(u.uploadId)?.chunks.get(index),
-            apply: (newRef) => {
-              const cur = this.uploads.get(u.uploadId)?.chunks.get(index);
-              if (cur && cur.seg === ref.seg && cur.slot === ref.slot) {
-                this.uploads.get(u.uploadId)!.chunks.set(index, newRef);
-              }
-            }
-          });
+        const seg = this.segments.get(id);
+        if (seg.unlinked || !seg.allocatable) continue;
+        const live = liveBySeg.get(id)?.length ?? 0;
+        if (seg.allocCursor - live > 0) {
+          candidates.push(id);
+          this.segments.setAllocatable(id, false);
         }
       }
-      for (const v of this.versions.values()) {
-        v.chunks.forEach((ref, index) => {
-          entries.push({
-            ref,
-            locate: () => this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index],
-            apply: (newRef) => {
-              const cur = this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index];
-              if (cur && cur.seg === ref.seg && cur.slot === ref.slot) {
-                this.versions.get(Manifest.vkey(v.objectId, v.version))!.chunks[index] = newRef;
-              }
-            }
-          });
-        });
-      }
 
-      const copyMap = new Map<string, ChunkRef>();
-      const destSegs: number[] = [];
+      // ---- per-segment copy + commit --------------------------------------
       onPhase?.("copy");
+      const destSegs: number[] = [];
+      const unlinked: number[] = [];
       let moved = 0;
       let cursor = { seg: -1, slot: 0 };
-      for (const entry of entries) {
-        const key = locKey(entry.ref);
-        let newRef = copyMap.get(key);
-        if (!newRef) {
-          // Read source bytes OUTSIDE the global lock: readAt only takes a
-          // segment hold and never touches shared state. Keeping it outside the
-          // lock prevents a deadlock when a concurrent download is suspended
-          // inside its request while holding segments.
-          const data = await this.segments.readAt(entry.ref.seg, entry.ref.slot, entry.ref.len);
+      const gcDelayMs = Number(process.env.GC_COPY_DELAY_MS ?? 0);
 
-          // Claim destination space and write under the lock so concurrent
-          // chunk puts never race on the same slot.
+      for (const segId of candidates) {
+        const segCopyMap = new Map<number, ChunkRef>(); // old slot -> new ref
+        for (const { slot, ref } of liveBySeg.get(segId) ?? []) {
+          // Read outside the lock: confirmed bytes are immutable, and a slow
+          // read must not serialise concurrent uploads/downloads.
+          const data = await this.segments.readAt(segId, slot, ref.len);
           const claimed = await this.withLock(async () => {
+            if (!this.isLocationLive(segId, slot)) return null; // deleted since snapshot
             if (cursor.seg < 0 || cursor.slot >= GC_CHUNKS_PER_SEGMENT) {
               await this.ensureWritableSegmentGc(destSegs);
               cursor = { seg: destSegs[destSegs.length - 1]!, slot: 0 };
             }
-            const segId = cursor.seg;
-            const slot = cursor.slot;
-            await this.segments.writeAt(segId, slot, data);
-            this.segments.markUsed(segId, slot);
+            const dest = { seg: cursor.seg, slot: cursor.slot };
+            await this.segments.writeAt(dest.seg, dest.slot, data);
+            this.segments.markUsed(dest.seg, dest.slot);
             cursor.slot++;
-            const gcDelayMs = Number(process.env.GC_COPY_DELAY_MS ?? 0);
             if (gcDelayMs > 0) await new Promise((r) => setTimeout(r, gcDelayMs));
-            return { segId, slot, sha: entry.ref.sha, len: entry.ref.len };
+            return dest;
           });
-          newRef = { state: entry.ref.state, seg: claimed.segId, slot: claimed.slot, sha: claimed.sha, len: claimed.len };
-          copyMap.set(key, newRef);
-          moved++;
+          if (claimed) {
+            segCopyMap.set(slot, { state: ref.state, seg: claimed.seg, slot: claimed.slot, sha: ref.sha, len: ref.len });
+            moved++;
+          }
+        }
+        // Commit this segment: remap every reference, persist, THEN unlink.
+        await this.withLock(async () => {
+          if (segCopyMap.size > 0) {
+            this.remapSegmentRefs(segId, segCopyMap);
+            await this.persist(null);
+          }
+          // Unlink only when nothing live points at the segment any more. A
+          // chunk confirmed just before the snapshot (or a version published
+          // from it) can keep a segment alive; it is reclaimed next cycle.
+          if (!this.isSegReferenced(segId)) {
+            await this.segments.unlink(segId);
+            unlinked.push(segId);
+          }
+        });
+      }
+
+      // Candidates that survived (a chunk raced the snapshot into them) stay
+      // linked; unpin them so they can take writes and be reclaimed next cycle.
+      for (const id of candidates) {
+        if (this.segments.has(id) && !this.segments.get(id).unlinked) {
+          this.segments.setAllocatable(id, true);
         }
       }
 
-      // ---- phase 2: atomic switch ---------------------------------------
-      onPhase?.("switch");
-      const unlinked: number[] = [];
-      await this.withLock(async () => {
-        for (const entry of entries) {
-          const cur = entry.locate();
-          // Only remap references that still point at the exact snapshot slot.
-          if (cur && cur.seg === entry.ref.seg && cur.slot === entry.ref.slot) {
-            entry.apply(copyMap.get(locKey(entry.ref))!);
-          }
-        }
-        const liveSegSet = new Set<number>();
-        for (const u of this.uploads.values()) for (const r of u.chunks.values()) liveSegSet.add(r.seg);
-        for (const v of this.versions.values()) for (const r of v.chunks) liveSegSet.add(r.seg);
-        // GC destination segments stay (they hold the compacted live data and
-        // the last one is the future write target). Every other linked segment
-        // is an old one and gets unlinked — even if an in-flight download still
-        // holds it open (its bytes remain counted until that download ends).
-        for (const id of destSegs) liveSegSet.add(id);
-        // Bytes confirmed during GC may also have landed in a brand-new
-        // non-destination segment; anything actually referenced is already in
-        // the set above, so no extra keep rule is needed.
-        await this.persist(null);
-        for (const id of [...oldSegIds].sort((a, b) => a - b)) {
-          if (!liveSegSet.has(id)) {
-            await this.segments.unlink(id);
-            unlinked.push(id);
-          }
-        }
-      });
+      // Record the final segment set so a restart opens exactly the files
+      // that still exist.
+      await this.withLock(() => this.persist(null));
       onPhase?.("done");
       return { movedChunks: moved, unlinkedSegments: unlinked };
     } finally {
       this.gcRunning = false;
+    }
+  }
+
+  /** Any live reference still pointing at this exact location? */
+  private isLocationLive(seg: number, slot: number): boolean {
+    for (const u of this.uploads.values()) {
+      for (const r of u.chunks.values()) if (r.seg === seg && r.slot === slot) return true;
+    }
+    for (const v of this.versions.values()) {
+      for (const r of v.chunks) if (r.seg === seg && r.slot === slot) return true;
+    }
+    return false;
+  }
+
+  /** Any live reference still pointing anywhere inside this segment? */
+  private isSegReferenced(seg: number): boolean {
+    for (const u of this.uploads.values()) {
+      for (const r of u.chunks.values()) if (r.seg === seg) return true;
+    }
+    for (const v of this.versions.values()) {
+      for (const r of v.chunks) if (r.seg === seg) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Repoint every reference that still addresses a copied slot of `segId`.
+   * Locations are immutable and content-identical, so only seg/slot change;
+   * this also remaps versions that were published after the snapshot.
+   */
+  private remapSegmentRefs(segId: number, segCopyMap: Map<number, ChunkRef>): void {
+    const remap = (r: ChunkRef): ChunkRef => {
+      if (r.seg !== segId) return r;
+      const nr = segCopyMap.get(r.slot);
+      return nr ? { ...r, seg: nr.seg, slot: nr.slot } : r;
+    };
+    for (const u of this.uploads.values()) {
+      for (const [idx, r] of u.chunks) u.chunks.set(idx, remap(r));
+    }
+    for (const v of this.versions.values()) {
+      v.chunks = v.chunks.map(remap);
     }
   }
 
@@ -522,7 +554,13 @@ export class ObjectStore {
       });
       for (const name of names) {
         const full = path.join(dir, name);
-        const st = await fs.stat(full);
+        // Files may vanish mid-walk: reclaim unlinks segments and the manifest
+        // temp file is renamed away on every commit. That is not an error.
+        const st = await fs.stat(full).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return null;
+          throw err;
+        });
+        if (!st) continue;
         if (st.isDirectory()) await walk(full);
         else {
           extraFiles++;

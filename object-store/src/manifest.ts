@@ -102,6 +102,9 @@ export class Manifest {
   }
 
   async load(): Promise<ManifestData | null> {
+    // A leftover temp file means a persist died between write and rename; the
+    // committed manifest.json is complete and authoritative, so drop the temp.
+    await fs.unlink(this.tmpPath).catch(() => {});
     try {
       const raw = await fs.readFile(this.path, "utf8");
       const data = JSON.parse(raw) as ManifestData;

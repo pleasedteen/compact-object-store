@@ -24,13 +24,12 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+/** Resolve as soon as a reclamation cycle is observed running. */
 async function waitForGc(client: StoreClient, timeoutMs = 15000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let sawRunning = false;
   while (Date.now() < deadline) {
     const s = await client.gcStatus();
-    if (s.running) sawRunning = true;
-    else if (sawRunning) return;
+    if (s.running) return;
     await new Promise((r) => setTimeout(r, 30));
   }
   throw new Error("GC never observed running");
@@ -130,6 +129,73 @@ describe("hard kill during reclamation and recovery", () => {
     expect(usage.count).toBeLessThanOrEqual(32);
 
     await srv.stop("SIGTERM");
+  });
+
+  it("survives SIGKILL right after the reclamation switch and resumes with bytes confirmed during GC", async () => {
+    const dir2 = await mkdtemp(path.join(tmpdir(), "os-kill-switch-"));
+    try {
+      // slow GC from the start so bytes can be confirmed inside the copy window
+      let srv: SpawnedServer = await spawnServer(dir2, { GC_COPY_DELAY_MS: "30" });
+      let client = srv.client;
+
+      const kept: Array<{ objectId: string; version: number; payload: Buffer }> = [];
+      const doomed: Array<{ objectId: string; version: number }> = [];
+      for (let i = 0; i < 12; i++) {
+        const objectId = `sw-${i % 3}`;
+        const payload = makePayload(0x3000 + i, VERSION_SIZE);
+        const pub = await uploadFull(client, objectId, payload);
+        if (i % 3 === 0) kept.push({ objectId, version: pub.version, payload });
+        else doomed.push({ objectId, version: pub.version });
+      }
+      for (const d of doomed) await client.delete(d.objectId, d.version);
+
+      // paused upload: 2 chunks confirmed before GC starts
+      const resumePayload = makePayload(0x777, CHUNK * 4);
+      const up = await client.createUpload("switch-resume", resumePayload.length);
+      for (let c = 0; c < 2; c++) {
+        await client.putChunk(up.uploadId, c, resumePayload.subarray(c * CHUNK, (c + 1) * CHUNK));
+      }
+
+      // reclaim; confirm 2 more chunks WHILE it copies, then let the switch finish
+      const gcPromise = client.reclaim();
+      await waitForGc(client);
+      for (let c = 2; c < 4; c++) {
+        const r = await client.putChunk(up.uploadId, c, resumePayload.subarray(c * CHUNK, (c + 1) * CHUNK));
+        expect(r.status).toBe(200);
+      }
+      const gc = await gcPromise; // reclamation fully committed
+      expect(gc.movedChunks).toBeGreaterThan(0);
+
+      await srv.stop("SIGKILL"); // hard kill right after the switch
+
+      srv = await spawnServer(dir2);
+      client = srv.client;
+
+      // surviving versions read byte-identical, deletions survived
+      for (const k of kept) {
+        expect(sha256Hex(await client.download(k.objectId, k.version))).toBe(sha256Hex(k.payload));
+      }
+      for (const d of doomed) {
+        const r = await client.request("GET", `/objects/${d.objectId}/versions/${d.version}`);
+        expect(r.status).toBe(404);
+      }
+
+      // resume position includes the bytes confirmed during reclamation
+      const st = await client.status(up.uploadId);
+      expect(st.contiguousChunks).toBe(4);
+      expect(st.confirmedBytes).toBe(CHUNK * 4);
+      const pub = await client.complete(up.uploadId);
+      expect(sha256Hex(await client.download("switch-resume", pub.version))).toBe(sha256Hex(resumePayload));
+
+      // no junk files, storage bounded
+      const usage = await dirFileUsage(dir2);
+      expect(usage.files.every((f) => f === "manifest.json" || /^segments\/seg-\d+\.dat$/.test(f))).toBe(true);
+      expect(usage.count).toBeLessThanOrEqual(32);
+
+      await srv.stop("SIGTERM");
+    } finally {
+      await rm(dir2, { recursive: true, force: true });
+    }
   });
 
   it("a publish response lost to SIGKILL returns the same version number on retry after restart", async () => {

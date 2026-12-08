@@ -26,6 +26,12 @@ let dir: string;
 const payloads: Buffer[] = [];
 const keptVersions = new Map<number, Buffer>(); // version number -> payload
 
+// A download of a to-be-deleted version, suspended before the deletions and
+// only resumed after reclamation has completed.
+let heldDownload: { first: Buffer; resume: () => Promise<Buffer>; abort: () => Promise<void> } | null = null;
+let heldVersion = -1;
+let heldPayload: Buffer | null = null;
+
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "os-gc-"));
   server = await startServer(dir, 0);
@@ -70,7 +76,7 @@ describe("acceptance: interlaced versions and online reclamation", () => {
 
     const usage = await dirFileUsage(dir);
     const stats = await client.stats();
-    // 64 MiB of dense payload + tiny manifest, packed into 4 MiB segments => 16 files
+    // 64 MiB of dense payload + tiny manifest, packed into 2.5 MiB segments => 26 files
     expect(usage.bytes).toBeLessThanOrEqual(MAX_BYTES);
     expect(usage.count).toBeLessThanOrEqual(MAX_FILES);
     expect(stats.totalBytes).toBeLessThanOrEqual(MAX_BYTES);
@@ -81,6 +87,14 @@ describe("acceptance: interlaced versions and online reclamation", () => {
   });
 
   it("deletes 96 versions interlaced with the 32 kept ones", async () => {
+    // Suspend a download of a version that is ABOUT to be deleted, halfway
+    // through. The in-flight download must still finish with the original
+    // bytes later — even after reclamation unlinks the underlying segments.
+    heldVersion = 1; // index 0 -> deleted below
+    heldPayload = payloads[heldVersion - 1]!;
+    heldDownload = await client.pausedDownload(`slide-${(heldVersion - 1) % 7}`, heldVersion, VERSION_SIZE / 2);
+    expect(heldDownload.first.length).toBe(VERSION_SIZE / 2);
+
     // every 4th version is kept (indices 3,7,11,...); the other 96 are deleted
     const deleted: number[] = [];
     const kept: number[] = [];
@@ -102,18 +116,12 @@ describe("acceptance: interlaced versions and online reclamation", () => {
       await Promise.all(pair.map((v) => client.delete(`slide-${(v - 1) % 7}`, v)));
     }
 
-    // deleted versions refuse new downloads
+    // deleted versions refuse new downloads (the paused one included)
     const probe = await client.request("GET", `/objects/slide-0/versions/${deleted[0]}`);
     expect(probe.status).toBe(404);
   });
 
-  it("completes reclamation while a download is paused halfway and a 1 MiB upload is paused", async () => {
-    // --- paused download of a kept version, stopped halfway ----------------
-    const keptEntry = [...keptVersions.entries()][0]!;
-    const [keptVersion, keptPayload] = keptEntry;
-    const held = await client.pausedDownload(`slide-${(keptVersion - 1) % 7}`, keptVersion, VERSION_SIZE / 2);
-    expect(held.first.length).toBe(VERSION_SIZE / 2);
-
+  it("completes reclamation while a download and a 1 MiB upload are paused", async () => {
     // --- paused 1 MiB upload with four confirmed chunks --------------------
     const pausedPayload = makePayload(0xdead, CHUNK * 4);
     const pausedUp = await client.createUpload("paused-upload", pausedPayload.length);
@@ -125,8 +133,41 @@ describe("acceptance: interlaced versions and online reclamation", () => {
     expect(pausedStatus.confirmedBytes).toBe(CHUNK * 4);
 
     // --- reclaim must finish despite both pauses ---------------------------
-    const gc = await client.reclaim();
-    expect(gc.movedChunks).toBeGreaterThan(0);
+    process.env.GC_COPY_DELAY_MS = "10"; // widen the copy window to work inside it
+    let gcSettled = false;
+    const gcPromise = client.reclaim();
+    gcPromise.then(
+      () => { gcSettled = true; },
+      () => { gcSettled = true; }
+    );
+
+    // New uploads/downloads started DURING reclamation complete normally,
+    // and deleted versions keep refusing new downloads.
+    const during = (async () => {
+      const p = makePayload(0xcafe, CHUNK * 2);
+      const pub = await uploadFull(client, "during-gc", p);
+      expect(sha256Hex(await client.download("during-gc", pub.version))).toBe(sha256Hex(p));
+      const [kv, kp] = [...keptVersions.entries()][0]!;
+      expect(sha256Hex(await client.download(`slide-${(kv - 1) % 7}`, kv))).toBe(sha256Hex(kp));
+      const probe = await client.request("GET", `/objects/slide-${(heldVersion - 1) % 7}/versions/${heldVersion}`);
+      expect(probe.status).toBe(404);
+    })();
+
+    // The 32-file / 72 MiB ceiling holds at EVERY moment of the cycle,
+    // counting manifest temp files and unlinked-but-still-open files.
+    try {
+      while (!gcSettled) {
+        const s = await client.stats();
+        expect(s.fileCount).toBeLessThanOrEqual(MAX_FILES);
+        expect(s.totalBytes).toBeLessThanOrEqual(MAX_BYTES);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const gc = await gcPromise;
+      await during;
+      expect(gc.movedChunks).toBeGreaterThan(0);
+    } finally {
+      delete process.env.GC_COPY_DELAY_MS;
+    }
 
     // --- accounting: held-unlinked files still count, total <= 24 MiB ------
     // The server's stats are the authoritative accounting: they include files
@@ -142,9 +183,9 @@ describe("acceptance: interlaced versions and online reclamation", () => {
     // linked-only view must never exceed the full accounting
     expect(disk.bytes).toBeLessThanOrEqual(stats.totalBytes);
 
-    // --- paused download finishes and matches pre-delete content ----------
-    const full = await held.resume();
-    expect(sha256Hex(full)).toBe(sha256Hex(keptPayload));
+    // --- paused download of the deleted version finishes byte-identical ----
+    const full = await heldDownload!.resume();
+    expect(sha256Hex(full)).toBe(sha256Hex(heldPayload!));
 
     // once holders drain, pinned files close and usage drops further
     const after = await client.stats();

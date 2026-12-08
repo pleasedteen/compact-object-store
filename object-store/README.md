@@ -14,9 +14,13 @@
   → fsync 目录”后才响应请求。已确认的分块、已发布版本、删除记录都在清单里，因此
   强杀重启后状态不丢。
 - 写入先 `fsync` 数据、再提交清单，保证“已确认的分块一定有持久字节支撑”。
-- 回收是**在线压缩**：快照存活引用 → 复制到新段 → 清单原子切换 → 取消旧段链接。
-  正在进行的上传/下载全程不中断；被下载持有的旧段即使目录项已删除，也保持 fd 可读，
-  其字节仍计入空间占用，直到下载结束。
+- 回收是**在线压缩**，按源段逐个提交：快照存活引用并按段分组 → 钉住含空洞的源段
+  （新分块不再分配进去）→ 逐段把存活分块复制进新段 → 同一临界区内重定向全部引用
+  （含回收期间新发布的版本）→ 持久化清单 → 才取消该源段链接。任一时刻最多多出
+  一个目标段的占用，因此全程满足 32 文件 / 72 MiB 上限；强杀落在任意位置，重启后
+  清单要么指向旧段（字节完整）、要么指向新段（字节已 fsync），永远一致。正在进行
+  的上传/下载全程不中断；被下载持有的旧段即使目录项已删除，也保持 fd 可读，其字节
+  仍计入空间占用，直到下载结束。
 
 ## 安装与一条命令测试
 
@@ -182,8 +186,10 @@ GET /health  -> { "ok": true }
 | 发布响应丢失后重试返回原版本号 | `core` + `crash > publish response lost to SIGKILL` |
 | 删除后禁止新下载、在途下载读完 | `core > deleted versions cannot be downloaded` |
 | 128×512KiB、96 交错删除、≤32 文件 / ≤72MiB | `reclaim > stores 128 ... / deletes 96 ...` |
-| 回收中暂停下载 + 暂停 1MiB 上传仍完成，且 ≤24MiB | `reclaim > completes reclamation while ...` |
+| 删除前挂起一笔待删版本下载 + 暂停 1MiB 上传，回收仍完成且 ≤24MiB | `reclaim > completes reclamation while ...` |
+| 回收全程 ≤32 文件 / ≤72MiB（临时文件与取消链接后仍打开的文件也计入） | `reclaim > completes reclamation while ...`（回收窗口内持续采样） |
+| 回收中发起的新上传/下载正常完成、已删版本新下载 404 | `reclaim > completes reclamation while ...` |
 | 回收后逐字节一致、续传并发布 | `reclaim` + `crash` |
-| 回收期间强杀重启，续传（含回收中新确认字节）、版本读取、删除状态 | `crash > hard kill during reclamation` |
+| 回收切换前后强杀重启，续传（含回收中新确认字节）、版本读取、删除状态 | `crash > hard kill during reclamation` + `crash > survives SIGKILL right after the reclamation switch` |
 
 故障夹具（下载挂起门控、GC 延迟、SIGKILL）详见 `tests/fixtures/README.md`。
