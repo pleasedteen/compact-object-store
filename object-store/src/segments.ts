@@ -2,29 +2,37 @@ import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as fssync from "node:fs";
 import path from "node:path";
-import { CHUNK_SIZE, CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT } from "./types.js";
+import { SEGMENT_MAX_BYTES, type SegmentKind } from "./types.js";
 
 interface OpenSeg {
   id: number;
   path: string;
   handle: FileHandle;
-  /** next free slot index */
-  allocCursor: number;
-  /** number of slots this segment can hold (16 for normal, 8 for GC-built) */
-  capacity: number;
+  /** normal write pool or GC compact destination pool */
+  kind: SegmentKind;
+  /** maximum dense payload bytes the segment may hold */
+  maxBytes: number;
+  /** next dense byte offset; equals the current file length for appended data */
+  used: number;
   /** true once the directory entry has been removed; bytes still count while held */
   unlinked: boolean;
   /** number of in-flight readers/writers keeping this file alive */
   holders: number;
-  /** current file length in bytes */
+  /** current logical file length in bytes (accounting metric) */
   length: number;
 }
 
+export interface SegmentCreateOptions {
+  maxBytes?: number;
+  kind?: SegmentKind;
+}
+
 /**
- * Owns every segment file descriptor. Segments are fixed-capacity (4 MiB);
- * chunk N of a segment lives at byte offset N*CHUNK_SIZE. A segment whose
- * directory entry has been removed stays fully readable until all holders
- * release it, and its bytes remain included in space accounting.
+ * Owns every segment file descriptor. Segments are dense byte-packed files:
+ * chunk records are appended back-to-back at real lengths, so variable-length
+ * tails do not waste space. Reads/writes address an explicit byte offset.
+ * A segment whose directory entry has been removed stays fully readable until
+ * all holders release it, and its bytes remain included in space accounting.
  */
 export class SegmentManager {
   private segs = new Map<number, OpenSeg>();
@@ -38,8 +46,8 @@ export class SegmentManager {
     return path.join(this.dir, `seg-${id}.dat`);
   }
 
-  /** Open an existing segment (after restart). */
-  async openExisting(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<void> {
+  /** Open an existing segment (after restart); its size is the dense cursor. */
+  async openExisting(id: number, opts: SegmentCreateOptions = {}): Promise<void> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "r+");
     const st = await handle.stat();
@@ -47,39 +55,41 @@ export class SegmentManager {
       id,
       path: p,
       handle,
-      allocCursor: Math.floor(st.size / CHUNK_SIZE),
-      capacity,
+      kind: opts.kind ?? "normal",
+      maxBytes: opts.maxBytes ?? SEGMENT_MAX_BYTES,
+      used: st.size,
+      length: st.size,
       unlinked: false,
-      holders: 0,
-      length: st.size
+      holders: 0
     });
   }
 
-  /** Create a fresh segment. It grows densely as slots are written. */
-  async create(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<OpenSeg> {
+  /** Create a fresh dense segment. It grows as records are appended. */
+  async create(id: number, opts: SegmentCreateOptions = {}): Promise<OpenSeg> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "w+");
     const seg: OpenSeg = {
       id,
       path: p,
       handle,
-      allocCursor: 0,
-      capacity,
+      kind: opts.kind ?? "normal",
+      maxBytes: opts.maxBytes ?? SEGMENT_MAX_BYTES,
+      used: 0,
+      length: 0,
       unlinked: false,
-      holders: 0,
-      length: 0
+      holders: 0
     };
     this.segs.set(id, seg);
     return seg;
   }
 
   async addNewSegment(id: number): Promise<OpenSeg> {
-    return this.create(id);
+    return this.create(id, { kind: "normal" });
   }
 
-  /** Create a compacted (smaller) segment used as a GC destination. */
+  /** Create a compacted segment used as a GC destination (separate pool). */
   async addGcSegment(id: number): Promise<OpenSeg> {
-    return this.create(id, GC_CHUNKS_PER_SEGMENT);
+    return this.create(id, { kind: "gc" });
   }
 
   get(id: number): OpenSeg {
@@ -96,24 +106,59 @@ export class SegmentManager {
     return [...this.segs.keys()].sort((a, b) => a - b);
   }
 
-  /** Allocate a free slot from a linked, non-full segment. */
-  allocate(): { seg: OpenSeg; slot: number } {
-    let seg: OpenSeg | undefined;
+  /** Whether a segment of the given pool can accept `len` dense bytes. */
+  hasRoom(len: number, kind: SegmentKind): boolean {
     for (const s of this.segs.values()) {
-      if (!s.unlinked && s.allocCursor < s.capacity) {
-        seg = s;
-        break;
-      }
+      if (s.kind === kind && !s.unlinked && s.used + len <= s.maxBytes) return true;
     }
-    if (!seg) throw new Error("no writable segment: call addNewSegment first");
-    const slot = seg.allocCursor++;
-    return { seg, slot };
+    return false;
   }
 
-  /** Record that GC wrote a slot, so normal allocation never reuses it. */
-  markUsed(id: number, slot: number): void {
-    const seg = this.get(id);
-    seg.allocCursor = Math.max(seg.allocCursor, slot + 1);
+  /** Whether one of `ids` (a specific reclamation cycle's destinations) fits. */
+  hasRoomIn(ids: number[], len: number): boolean {
+    for (const id of ids) {
+      const s = this.segs.get(id);
+      if (s && !s.unlinked && s.used + len <= s.maxBytes) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reserve dense space for one record in the first fitting segment of the
+   * requested pool. The cursor advances immediately; the caller writes at the
+   * returned offset under the store's serialising lock.
+   */
+  allocate(len: number, kind: SegmentKind): { seg: OpenSeg; offset: number } {
+    for (const s of this.segs.values()) {
+      if (s.kind === kind && !s.unlinked && s.used + len <= s.maxBytes) {
+        const offset = s.used;
+        s.used = offset + len;
+        s.length = s.used;
+        return { seg: s, offset };
+      }
+    }
+    throw new Error(`no writable ${kind} segment with room for ${len} bytes`);
+  }
+
+  /**
+   * Allocate inside one reclamation cycle's OWN destination segments only.
+   * A fresh cycle always starts with an empty id list and creates new files,
+   * so it can never append compacted copies into segments that still hold the
+   * previous cycle's live data (which would duplicate bytes and leak space).
+   * A resumed crash cycle passes its persisted destSegs, so it correctly
+   * continues at the dense cursor of its partially written destinations.
+   */
+  allocateFrom(ids: number[], len: number): { seg: OpenSeg; offset: number } {
+    for (const id of ids) {
+      const s = this.segs.get(id);
+      if (s && !s.unlinked && s.used + len <= s.maxBytes) {
+        const offset = s.used;
+        s.used = offset + len;
+        s.length = s.used;
+        return { seg: s, offset };
+      }
+    }
+    throw new Error(`no room in cycle destination segments for ${len} bytes`);
   }
 
   acquire(id: number): OpenSeg {
@@ -144,41 +189,47 @@ export class SegmentManager {
     }
   }
 
+  /** Delete a segment file without opening it (startup orphan cleanup). */
+  async deleteFileIfExists(id: number): Promise<void> {
+    await fs.unlink(this.segPath(id)).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+    });
+  }
+
   private async closeAndForget(seg: OpenSeg): Promise<void> {
     this.segs.delete(seg.id);
     await seg.handle.close().catch(() => {});
   }
 
-  /** Read one chunk's payload (used by GC copy). Acquires/releases its own hold. */
-  async readAt(id: number, slot: number, len: number): Promise<Buffer> {
+  /** Read one record's payload (used by GC copy). Acquires/releases its own hold. */
+  async readAt(id: number, offset: number, len: number): Promise<Buffer> {
     const seg = this.acquire(id);
     try {
-      return await this.readHeld(seg, slot, len);
+      return await this.readHeld(seg, offset, len);
     } finally {
       this.release(id);
     }
   }
 
   /** Read from a segment the caller already holds (e.g. an open download). */
-  async readHeld(seg: OpenSeg, slot: number, len: number): Promise<Buffer> {
+  async readHeld(seg: OpenSeg, offset: number, len: number): Promise<Buffer> {
     const buf = Buffer.allocUnsafe(len);
     let off = 0;
     while (off < len) {
-      const { bytesRead } = await seg.handle.read(buf, off, len - off, slot * CHUNK_SIZE + off);
-      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} slot ${slot}`);
+      const { bytesRead } = await seg.handle.read(buf, off, len - off, offset + off);
+      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} at offset ${offset}`);
       off += bytesRead;
     }
     return buf;
   }
 
   /**
-   * Write one chunk with fsync so a confirmed ref is always backed by durable
-   * bytes. Writes are serialised per segment by the store's write mutex.
+   * Write one record with fsync so a confirmed ref is always backed by durable
+   * bytes. Writes are serialised per store write mutex.
    */
-  async writeAt(id: number, slot: number, data: Buffer): Promise<void> {
+  async writeAt(id: number, offset: number, data: Buffer): Promise<void> {
     const seg = this.acquire(id);
     try {
-      const offset = slot * CHUNK_SIZE;
       let off = 0;
       while (off < data.length) {
         const { bytesWritten } = await seg.handle.write(data, off, data.length - off, offset + off);
@@ -186,13 +237,15 @@ export class SegmentManager {
         off += bytesWritten;
       }
       await seg.handle.sync();
-      seg.length = Math.max(seg.length, offset + data.length);
+      const end = offset + data.length;
+      if (end > seg.length) seg.length = end;
+      if (end > seg.used) seg.used = end;
     } finally {
       this.release(id);
     }
   }
 
-  /** Space accounting: linked files at their real length, held-unlinked at full size. */
+  /** Space accounting: linked files at real length, held-unlinked at full size. */
   spaceUsage(): { linked: Array<{ id: number; bytes: number }>; heldUnlinked: Array<{ id: number; bytes: number }> } {
     const linked: Array<{ id: number; bytes: number }> = [];
     const heldUnlinked: Array<{ id: number; bytes: number }> = [];
@@ -205,7 +258,7 @@ export class SegmentManager {
     return { linked, heldUnlinked };
   }
 
-  /** Reconcile after restart: remove segment files that the manifest no longer knows. */
+  /** Reconcile after restart: remove segment files that are not in the keep set. */
   async removeUnknownFiles(knownIds: Set<number>): Promise<string[]> {
     const removed: string[] = [];
     const entries = await fs.readdir(this.dir).catch((err: NodeJS.ErrnoException) => {

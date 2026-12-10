@@ -156,7 +156,7 @@ async function handle(store: ObjectStore, req: http.IncomingMessage, res: http.S
 
   // GET /gc
   if (p === "/gc" && method === "GET") {
-    sendJson(res, 200, { running: store.isGcRunning() });
+    sendJson(res, 200, { running: store.isGcRunning(), phase: store.gcPhase() });
     return;
   }
 
