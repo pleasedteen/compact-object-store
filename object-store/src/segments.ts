@@ -2,16 +2,18 @@ import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as fssync from "node:fs";
 import path from "node:path";
-import { CHUNK_SIZE, CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT } from "./types.js";
+import { CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT } from "./types.js";
 
-interface OpenSeg {
+export interface OpenSeg {
   id: number;
   path: string;
   handle: FileHandle;
-  /** next free slot index */
-  allocCursor: number;
-  /** number of slots this segment can hold (16 for normal, 8 for GC-built) */
-  capacity: number;
+  /** number of packed chunks currently in the segment */
+  chunkCount: number;
+  /** maximum number of chunks this segment may hold (10 normal, 8 GC) */
+  maxChunks: number;
+  /** bytes already packed densely; also the next write offset */
+  usedBytes: number;
   /** true once the directory entry has been removed; bytes still count while held */
   unlinked: boolean;
   /** number of in-flight readers/writers keeping this file alive */
@@ -21,10 +23,12 @@ interface OpenSeg {
 }
 
 /**
- * Owns every segment file descriptor. Segments are fixed-capacity (4 MiB);
- * chunk N of a segment lives at byte offset N*CHUNK_SIZE. A segment whose
- * directory entry has been removed stays fully readable until all holders
- * release it, and its bytes remain included in space accounting.
+ * Owns every segment file descriptor. Chunks are packed **back-to-back by their
+ * real payload length** at dense byte offsets (a 1..8 KiB tail does not waste a
+ * full 256 KiB slot). A segment rolls after `maxChunks` chunks (10 for normal
+ * write segments ≈ 2.5 MiB of full chunks; 8 for GC destinations = 2 MiB).
+ * A segment whose directory entry has been removed stays fully readable until
+ * all holders release it, and its bytes remain included in space accounting.
  */
 export class SegmentManager {
   private segs = new Map<number, OpenSeg>();
@@ -38,8 +42,8 @@ export class SegmentManager {
     return path.join(this.dir, `seg-${id}.dat`);
   }
 
-  /** Open an existing segment (after restart). */
-  async openExisting(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<void> {
+  /** Open an existing segment after restart. Dense layout makes st_size the packed end. */
+  async openExisting(id: number, maxChunks = CHUNKS_PER_SEGMENT): Promise<void> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "r+");
     const st = await handle.stat();
@@ -47,24 +51,32 @@ export class SegmentManager {
       id,
       path: p,
       handle,
-      allocCursor: Math.floor(st.size / CHUNK_SIZE),
-      capacity,
+      chunkCount: 0, // reconciled from manifest refs via adoptChunkCount
+      maxChunks,
+      usedBytes: st.size,
       unlinked: false,
       holders: 0,
       length: st.size
     });
   }
 
-  /** Create a fresh segment. It grows densely as slots are written. */
-  async create(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<OpenSeg> {
+  /** Record how many manifest references point at a reopened segment. */
+  adoptChunkCount(id: number, count: number): void {
+    const s = this.segs.get(id);
+    if (s) s.chunkCount = Math.max(s.chunkCount, count);
+  }
+
+  /** Create a fresh segment. It grows densely as chunks are packed. */
+  async create(id: number, maxChunks = CHUNKS_PER_SEGMENT): Promise<OpenSeg> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "w+");
     const seg: OpenSeg = {
       id,
       path: p,
       handle,
-      allocCursor: 0,
-      capacity,
+      chunkCount: 0,
+      maxChunks,
+      usedBytes: 0,
       unlinked: false,
       holders: 0,
       length: 0
@@ -74,10 +86,10 @@ export class SegmentManager {
   }
 
   async addNewSegment(id: number): Promise<OpenSeg> {
-    return this.create(id);
+    return this.create(id, CHUNKS_PER_SEGMENT);
   }
 
-  /** Create a compacted (smaller) segment used as a GC destination. */
+  /** Create a compacted (smaller chunk-count) segment used as a GC destination. */
   async addGcSegment(id: number): Promise<OpenSeg> {
     return this.create(id, GC_CHUNKS_PER_SEGMENT);
   }
@@ -96,24 +108,44 @@ export class SegmentManager {
     return [...this.segs.keys()].sort((a, b) => a - b);
   }
 
-  /** Allocate a free slot from a linked, non-full segment. */
-  allocate(): { seg: OpenSeg; slot: number } {
+  /** Whether any linked segment still has a free chunk slot. */
+  hasAllocatable(): boolean {
+    for (const s of this.segs.values()) {
+      if (!s.unlinked && s.chunkCount < s.maxChunks) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Allocate dense space for one chunk in the first linked segment (creation
+   * order) that still has a chunk slot. Returns the byte offset the payload is
+   * written at and advances the packing cursor.
+   */
+  allocate(len: number): { seg: OpenSeg; off: number } {
     let seg: OpenSeg | undefined;
     for (const s of this.segs.values()) {
-      if (!s.unlinked && s.allocCursor < s.capacity) {
+      if (!s.unlinked && s.chunkCount < s.maxChunks) {
         seg = s;
         break;
       }
     }
     if (!seg) throw new Error("no writable segment: call addNewSegment first");
-    const slot = seg.allocCursor++;
-    return { seg, slot };
+    const off = seg.usedBytes;
+    seg.usedBytes += len;
+    seg.chunkCount++;
+    return { seg, off };
   }
 
-  /** Record that GC wrote a slot, so normal allocation never reuses it. */
-  markUsed(id: number, slot: number): void {
+  /** Allocate in a specific segment (used by GC's own destination cursor). */
+  allocateIn(id: number, len: number): { seg: OpenSeg; off: number } {
     const seg = this.get(id);
-    seg.allocCursor = Math.max(seg.allocCursor, slot + 1);
+    if (seg.unlinked || seg.chunkCount >= seg.maxChunks) {
+      throw new Error(`segment ${id} has no GC slot`);
+    }
+    const off = seg.usedBytes;
+    seg.usedBytes += len;
+    seg.chunkCount++;
+    return { seg, off };
   }
 
   acquire(id: number): OpenSeg {
@@ -150,43 +182,42 @@ export class SegmentManager {
   }
 
   /** Read one chunk's payload (used by GC copy). Acquires/releases its own hold. */
-  async readAt(id: number, slot: number, len: number): Promise<Buffer> {
+  async readAt(id: number, off: number, len: number): Promise<Buffer> {
     const seg = this.acquire(id);
     try {
-      return await this.readHeld(seg, slot, len);
+      return await this.readHeld(seg, off, len);
     } finally {
       this.release(id);
     }
   }
 
   /** Read from a segment the caller already holds (e.g. an open download). */
-  async readHeld(seg: OpenSeg, slot: number, len: number): Promise<Buffer> {
+  async readHeld(seg: OpenSeg, off: number, len: number): Promise<Buffer> {
     const buf = Buffer.allocUnsafe(len);
-    let off = 0;
-    while (off < len) {
-      const { bytesRead } = await seg.handle.read(buf, off, len - off, slot * CHUNK_SIZE + off);
-      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} slot ${slot}`);
-      off += bytesRead;
+    let readOff = 0;
+    while (readOff < len) {
+      const { bytesRead } = await seg.handle.read(buf, readOff, len - readOff, off + readOff);
+      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} at offset ${off}`);
+      readOff += bytesRead;
     }
     return buf;
   }
 
   /**
-   * Write one chunk with fsync so a confirmed ref is always backed by durable
-   * bytes. Writes are serialised per segment by the store's write mutex.
+   * Write one chunk at its dense offset with fsync so a confirmed ref is always
+   * backed by durable bytes. Writes are serialised by the store's write mutex.
    */
-  async writeAt(id: number, slot: number, data: Buffer): Promise<void> {
+  async writeAt(id: number, off: number, data: Buffer): Promise<void> {
     const seg = this.acquire(id);
     try {
-      const offset = slot * CHUNK_SIZE;
-      let off = 0;
-      while (off < data.length) {
-        const { bytesWritten } = await seg.handle.write(data, off, data.length - off, offset + off);
+      let writeOff = 0;
+      while (writeOff < data.length) {
+        const { bytesWritten } = await seg.handle.write(data, writeOff, data.length - writeOff, off + writeOff);
         if (bytesWritten <= 0) throw new Error("short write");
-        off += bytesWritten;
+        writeOff += bytesWritten;
       }
       await seg.handle.sync();
-      seg.length = Math.max(seg.length, offset + data.length);
+      seg.length = Math.max(seg.length, off + data.length);
     } finally {
       this.release(id);
     }

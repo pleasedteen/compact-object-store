@@ -1,25 +1,27 @@
 // Shared on-disk and in-memory data model.
 
 export const CHUNK_SIZE = 256 * 1024; // 256 KiB
-// Normal write segments hold 10 chunks (2.5 MiB). The initial 64 MiB
-// acceptance data set then uses 26 segment files (+ manifest), inside the
-// 32-file ceiling, while a paused download pins at most a few small segments.
-export const SEGMENT_CAPACITY = 10 * CHUNK_SIZE; // 2.5 MiB = 10 chunks
-export const CHUNKS_PER_SEGMENT = SEGMENT_CAPACITY / CHUNK_SIZE; // 10
-// Reclamation compacts live data into smaller, densely-grown segments so that
-// bytes temporarily pinned by a paused download stay within the 24 MiB budget.
-export const GC_SEGMENT_CAPACITY = 2 * 1024 * 1024; // 2 MiB = 8 chunks
-export const GC_CHUNKS_PER_SEGMENT = GC_SEGMENT_CAPACITY / CHUNK_SIZE; // 8
+// Normal write segments hold 10 chunks. Chunks are packed densely by their real
+// length (a short final tail occupies only its own bytes), so a segment's file
+// length is the sum of the payloads packed into it (at most 2.5 MiB when every
+// chunk is a full 256 KiB block). The initial 64 MiB acceptance data set then
+// uses 26 segment files (+ manifest), inside the 32-file ceiling.
+export const SEGMENT_CAPACITY = 10 * CHUNK_SIZE; // 2.5 MiB max for full chunks
+export const CHUNKS_PER_SEGMENT = 10;
+// Reclamation compacts live data into smaller chunk-count segments so that
+// bytes temporarily pinned by a paused download stay within tight budgets.
+export const GC_SEGMENT_CAPACITY = 2 * 1024 * 1024; // 2 MiB for full chunks
+export const GC_CHUNKS_PER_SEGMENT = 8;
 
 export type RefState = "upload" | "version";
 
-/** A physical location of one chunk inside a segment file. */
+/** A physical location of one chunk inside a segment file (dense byte offset). */
 export interface ChunkRef {
   state: RefState;
   /** segment file id (filename is seg-<id>.dat) */
   seg: number;
-  /** chunk index inside the segment (0..CHUNKS_PER_SEGMENT-1) */
-  slot: number;
+  /** byte offset of the chunk payload inside the segment (back-to-back packing) */
+  off: number;
   /** sha256 hex of the chunk payload */
   sha: string;
   /** payload length in bytes (<= CHUNK_SIZE) */

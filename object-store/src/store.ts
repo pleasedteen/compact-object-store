@@ -2,17 +2,8 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Manifest } from "./manifest.js";
-import { SegmentManager } from "./segments.js";
-import {
-  CHUNK_SIZE,
-  CHUNKS_PER_SEGMENT,
-  GC_CHUNKS_PER_SEGMENT,
-  type ChunkRef,
-  type GcState,
-  type StoreStats,
-  type UploadRec,
-  type VersionRec
-} from "./types.js";
+import { SegmentManager, type OpenSeg } from "./segments.js";
+import { CHUNK_SIZE, type ChunkRef, type GcState, type StoreStats, type UploadRec, type VersionRec } from "./types.js";
 
 export class ConflictError extends Error {
   status = 409;
@@ -48,7 +39,11 @@ export interface DownloadHandle {
   close(): void;
 }
 
-const locKey = (r: ChunkRef): string => `${r.seg}:${r.slot}`;
+const locKey = (r: ChunkRef): string => `${r.seg}:${r.off}`;
+
+function isEnoent(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
 
 export class ObjectStore {
   readonly dataDir: string;
@@ -88,6 +83,9 @@ export class ObjectStore {
 
   async open(): Promise<void> {
     await fs.mkdir(this.segDir, { recursive: true });
+    // A hard kill inside manifest persistence can leave the fixed-name temp
+    // file behind; the atomic rename means it is never part of committed state.
+    await fs.unlink(path.join(this.dataDir, "manifest.json.tmp")).catch(() => {});
     const loaded = await this.manifest.load();
     if (loaded) {
       const restored = Manifest.fromData(loaded);
@@ -109,8 +107,28 @@ export class ObjectStore {
       }
 
       const known = new Set(loaded.liveSegments);
+      let missingListed = 0;
       for (const id of [...known].sort((a, b) => a - b)) {
-        await this.segments.openExisting(id);
+        try {
+          await this.segments.openExisting(id);
+        } catch (err) {
+          // A committed switch followed by unlink (with a kill in the reap /
+          // prune window) can list segment paths that no longer exist. The
+          // switched refs already point at the compact destinations, so the
+          // stale ids are unreferenced and safe to skip.
+          if (isEnoent(err)) {
+            missingListed++;
+            continue;
+          }
+          throw err;
+        }
+      }
+      // Reconstruct dense packing cursor state from the committed references.
+      for (const u of this.uploads.values()) {
+        for (const r of u.chunks.values()) this.segments.adoptChunkCount(r.seg, 1);
+      }
+      for (const v of this.versions.values()) {
+        for (const r of v.chunks) this.segments.adoptChunkCount(r.seg, 1);
       }
       // Defensive: drop confirmed refs whose bytes cannot possibly be on disk
       // (a torn tail beyond the segment length). Normal fsync ordering prevents
@@ -118,11 +136,11 @@ export class ObjectStore {
       for (const u of this.uploads.values()) {
         for (const [idx, ref] of [...u.chunks]) {
           const seg = this.segments.has(ref.seg) ? this.segments.get(ref.seg) : undefined;
-          if (!seg || (ref.slot + 1) * CHUNK_SIZE > seg.length) u.chunks.delete(idx);
+          if (!seg || ref.off + ref.len > seg.length) u.chunks.delete(idx);
         }
       }
       await this.segments.removeUnknownFiles(known);
-      if (staleGc) await this.persist(null);
+      if (staleGc || missingListed > 0) await this.persist(null);
     }
   }
 
@@ -236,9 +254,9 @@ export class ObjectStore {
         throw new ConflictError(`chunk ${index} already confirmed with different content`);
       }
       await this.ensureWritableSegment();
-      const { seg, slot } = this.segments.allocate();
-      const ref: ChunkRef = { state: "upload", seg: seg.id, slot, sha, len: data.length };
-      await this.segments.writeAt(seg.id, slot, data);
+      const { seg, off } = this.segments.allocate(data.length);
+      const ref: ChunkRef = { state: "upload", seg: seg.id, off, sha, len: data.length };
+      await this.segments.writeAt(seg.id, off, data);
       u.chunks.set(index, ref);
       await this.persist(null);
       return { index, sha, duplicated: false };
@@ -246,10 +264,7 @@ export class ObjectStore {
   }
 
   private async ensureWritableSegment(): Promise<void> {
-    for (const id of this.segments.liveIds()) {
-      const s = this.segments.get(id);
-      if (!s.unlinked && s.allocCursor < s.capacity) return;
-    }
+    if (this.segments.hasAllocatable()) return;
     const id = this.nextSegmentId++;
     await this.segments.addNewSegment(id);
   }
@@ -336,7 +351,7 @@ export class ObjectStore {
         if (closed) throw new Error("download closed");
         const ref = refs[index]!;
         // The download already holds this segment open for its whole lifetime.
-        return this.segments.readHeld(this.segments.get(ref.seg), ref.slot, ref.len);
+        return this.segments.readHeld(this.segments.get(ref.seg), ref.off, ref.len);
       },
       close: () => {
         if (closed) return;
@@ -372,14 +387,52 @@ export class ObjectStore {
     return this.gcRunning;
   }
 
+  /** Snapshot entry binding one live chunk reference to its mutable record. */
+  private buildSnapshotEntries(): SnapshotEntry[] {
+    const entries: SnapshotEntry[] = [];
+    for (const u of this.uploads.values()) {
+      for (const [index, ref] of u.chunks) {
+        entries.push({
+          ref,
+          locate: () => this.uploads.get(u.uploadId)?.chunks.get(index),
+          apply: (newRef) => {
+            const cur = this.uploads.get(u.uploadId)?.chunks.get(index);
+            if (cur && cur.seg === ref.seg && cur.off === ref.off) {
+              this.uploads.get(u.uploadId)!.chunks.set(index, newRef);
+            }
+          }
+        });
+      }
+    }
+    for (const v of this.versions.values()) {
+      v.chunks.forEach((ref, index) => {
+        entries.push({
+          ref,
+          locate: () => this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index],
+          apply: (newRef) => {
+            const cur = this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index];
+            if (cur && cur.seg === ref.seg && cur.off === ref.off) {
+              this.versions.get(Manifest.vkey(v.objectId, v.version))!.chunks[index] = newRef;
+            }
+          }
+        });
+      });
+    }
+    return entries;
+  }
+
   /**
-   * Online compaction.
-   *  Phase 1 (no global lock): snapshot every live chunk reference and copy the
-   *    reachable bytes into fresh densely packed segments. Concurrent uploads
-   *    and downloads keep working; newly confirmed chunks simply are not part
-   *    of the snapshot and stay where they are.
+   * Online compaction ("organize").
+   *  Phase 1 (no global lock across copies): snapshot every live chunk reference
+   *    and copy the reachable bytes into fresh densely-packed GC segments.
+   *    Concurrent uploads and downloads keep working; chunks confirmed while
+   *    copying are picked up by the drain loop below.
+   *  Phase 1b (drain): re-scan for references that arrived after the snapshot
+   *    (e.g. an out-of-order short tail of an upload with a middle hole) and
+   *    copy them into the same compact destination set.
    *  Phase 2 (short critical section): remap all references through the copy
-   *    map, persist the manifest atomically, then unlink the old segment files.
+   *    map, persist the manifest atomically, unlink the old segment files, then
+   *    persist once more so liveSegments matches the linked directory set.
    *    Files still held by in-flight downloads remain open and byte-identical
    *    until those downloads finish; their length still counts against quota.
    */
@@ -389,124 +442,109 @@ export class ObjectStore {
     try {
       // ---- phase 1: snapshot + copy -------------------------------------
       onPhase?.("snapshot");
-      interface SnapshotEntry {
-        ref: ChunkRef;
-        locate: () => ChunkRef | undefined;
-        apply: (newRef: ChunkRef) => void;
-      }
-      const entries: SnapshotEntry[] = [];
-      const oldSegIds = new Set<number>();
-      for (const id of this.segments.liveIds()) {
-        if (!this.segments.get(id).unlinked) oldSegIds.add(id);
-      }
-      for (const u of this.uploads.values()) {
-        for (const [index, ref] of u.chunks) {
-          entries.push({
-            ref,
-            locate: () => this.uploads.get(u.uploadId)?.chunks.get(index),
-            apply: (newRef) => {
-              const cur = this.uploads.get(u.uploadId)?.chunks.get(index);
-              if (cur && cur.seg === ref.seg && cur.slot === ref.slot) {
-                this.uploads.get(u.uploadId)!.chunks.set(index, newRef);
-              }
-            }
-          });
-        }
-      }
-      for (const v of this.versions.values()) {
-        v.chunks.forEach((ref, index) => {
-          entries.push({
-            ref,
-            locate: () => this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index],
-            apply: (newRef) => {
-              const cur = this.versions.get(Manifest.vkey(v.objectId, v.version))?.chunks[index];
-              if (cur && cur.seg === ref.seg && cur.slot === ref.slot) {
-                this.versions.get(Manifest.vkey(v.objectId, v.version))!.chunks[index] = newRef;
-              }
-            }
-          });
-        });
-      }
+      const entries = this.buildSnapshotEntries();
 
       const copyMap = new Map<string, ChunkRef>();
       const destSegs: number[] = [];
-      onPhase?.("copy");
+      const allEntries: SnapshotEntry[] = [...entries];
       let moved = 0;
-      let cursor = { seg: -1, slot: 0 };
-      for (const entry of entries) {
-        const key = locKey(entry.ref);
-        let newRef = copyMap.get(key);
-        if (!newRef) {
-          // Read source bytes OUTSIDE the global lock: readAt only takes a
-          // segment hold and never touches shared state. Keeping it outside the
-          // lock prevents a deadlock when a concurrent download is suspended
-          // inside its request while holding segments.
-          const data = await this.segments.readAt(entry.ref.seg, entry.ref.slot, entry.ref.len);
+      onPhase?.("copy");
 
-          // Claim destination space and write under the lock so concurrent
-          // chunk puts never race on the same slot.
-          const claimed = await this.withLock(async () => {
-            if (cursor.seg < 0 || cursor.slot >= GC_CHUNKS_PER_SEGMENT) {
-              await this.ensureWritableSegmentGc(destSegs);
-              cursor = { seg: destSegs[destSegs.length - 1]!, slot: 0 };
-            }
-            const segId = cursor.seg;
-            const slot = cursor.slot;
-            await this.segments.writeAt(segId, slot, data);
-            this.segments.markUsed(segId, slot);
-            cursor.slot++;
-            const gcDelayMs = Number(process.env.GC_COPY_DELAY_MS ?? 0);
-            if (gcDelayMs > 0) await new Promise((r) => setTimeout(r, gcDelayMs));
-            return { segId, slot, sha: entry.ref.sha, len: entry.ref.len };
-          });
-          newRef = { state: entry.ref.state, seg: claimed.segId, slot: claimed.slot, sha: claimed.sha, len: claimed.len };
-          copyMap.set(key, newRef);
-          moved++;
+      const copyEntry = async (entry: SnapshotEntry): Promise<void> => {
+        const key = locKey(entry.ref);
+        if (copyMap.has(key)) return;
+        // Read source bytes OUTSIDE the global lock: readAt only takes a
+        // segment hold and never touches shared state. Keeping it outside the
+        // lock prevents a deadlock when a concurrent download is suspended
+        // inside its request while holding segments.
+        const data = await this.segments.readAt(entry.ref.seg, entry.ref.off, entry.ref.len);
+
+        // Claim destination space and write under the lock so concurrent
+        // chunk puts never race on the same dense offset.
+        const claimed = await this.withLock(async () => {
+          const { seg, off } = await this.claimGcSpace(data.length, destSegs);
+          await this.segments.writeAt(seg.id, off, data);
+          const gcDelayMs = Number(process.env.GC_COPY_DELAY_MS ?? 0);
+          if (gcDelayMs > 0) await new Promise((r) => setTimeout(r, gcDelayMs));
+          return { segId: seg.id, off, sha: entry.ref.sha, len: entry.ref.len };
+        });
+        copyMap.set(key, { state: entry.ref.state, seg: claimed.segId, off: claimed.off, sha: claimed.sha, len: claimed.len });
+        moved++;
+      };
+
+      for (const entry of entries) {
+        await copyEntry(entry);
+      }
+
+      // ---- phase 1b: converge chunks confirmed during the copy window ----
+      // A PUT can land between per-chunk lock sections (the GC delay widens
+      // this window for fault drills). Re-scan until every current reference
+      // is represented in the copy map; each iteration copies newly seen refs.
+      for (let guard = 0; guard < 16; guard++) {
+        const fresh = this.buildSnapshotEntries();
+        const late = fresh.filter((e) => !copyMap.has(locKey(e.ref)));
+        if (late.length === 0) break;
+        for (const entry of late) {
+          allEntries.push(entry);
+          await copyEntry(entry);
         }
       }
 
-      // ---- phase 2: atomic switch ---------------------------------------
+      // ---- phase 2: atomic switch + reap --------------------------------
       onPhase?.("switch");
       const unlinked: number[] = [];
       await this.withLock(async () => {
-        for (const entry of entries) {
+        for (const entry of allEntries) {
           const cur = entry.locate();
-          // Only remap references that still point at the exact snapshot slot.
-          if (cur && cur.seg === entry.ref.seg && cur.slot === entry.ref.slot) {
-            entry.apply(copyMap.get(locKey(entry.ref))!);
+          // Only remap references that still point at the exact snapshot location.
+          if (cur && cur.seg === entry.ref.seg && cur.off === entry.ref.off) {
+            const newRef = copyMap.get(locKey(entry.ref));
+            if (newRef) entry.apply(newRef);
           }
         }
         const liveSegSet = new Set<number>();
         for (const u of this.uploads.values()) for (const r of u.chunks.values()) liveSegSet.add(r.seg);
         for (const v of this.versions.values()) for (const r of v.chunks) liveSegSet.add(r.seg);
         // GC destination segments stay (they hold the compacted live data and
-        // the last one is the future write target). Every other linked segment
-        // is an old one and gets unlinked — even if an in-flight download still
-        // holds it open (its bytes remain counted until that download ends).
+        // the last one is the future write target).
         for (const id of destSegs) liveSegSet.add(id);
-        // Bytes confirmed during GC may also have landed in a brand-new
-        // non-destination segment; anything actually referenced is already in
-        // the set above, so no extra keep rule is needed.
+
+        // Commit the remap first: after this point canonical refs only point at
+        // compact destination segments.
         await this.persist(null);
-        for (const id of [...oldSegIds].sort((a, b) => a - b)) {
-          if (!liveSegSet.has(id)) {
-            await this.segments.unlink(id);
-            unlinked.push(id);
-          }
+
+        // Unlink every now-unreferenced linked segment. A segment still held by
+        // an in-flight download keeps its inode/fd readable and stays counted
+        // as held-unlinked until the download ends.
+        for (const id of this.segments.liveIds()) {
+          const seg = this.segments.get(id);
+          if (seg.unlinked || liveSegSet.has(id)) continue;
+          await this.segments.unlink(id);
+          unlinked.push(id);
         }
+
+        // Rewrite liveSegments without the just-unlinked ids so a restart in a
+        // later crash window never opens a path whose directory entry is gone.
+        await this.persist(null);
       });
       onPhase?.("done");
-      return { movedChunks: moved, unlinkedSegments: unlinked };
+      return { movedChunks: moved, unlinkedSegments: unlinked.sort((a, b) => a - b) };
     } finally {
       this.gcRunning = false;
     }
   }
 
-  /** GC creates its own compact destination segments, never sharing slots with writers. */
-  private async ensureWritableSegmentGc(destSegs: number[]): Promise<void> {
-    const id = this.nextSegmentId++;
-    await this.segments.addGcSegment(id);
-    destSegs.push(id);
+  /** Claim dense space in the active GC destination, rolling a new segment at its chunk cap. */
+  private async claimGcSpace(len: number, destSegs: number[]): Promise<{ seg: OpenSeg; off: number }> {
+    const lastId = destSegs[destSegs.length - 1];
+    const last = lastId === undefined ? undefined : this.segments.get(lastId);
+    if (!last || last.unlinked || last.chunkCount >= last.maxChunks) {
+      const id = this.nextSegmentId++;
+      await this.segments.addGcSegment(id);
+      destSegs.push(id);
+      return this.segments.allocateIn(id, len);
+    }
+    return this.segments.allocateIn(last.id, len);
   }
 
   // ---- accounting --------------------------------------------------------
@@ -541,6 +579,12 @@ export class ObjectStore {
       heldUnlinkedFiles: heldUnlinked.length
     };
   }
+}
+
+interface SnapshotEntry {
+  ref: ChunkRef;
+  locate: () => ChunkRef | undefined;
+  apply: (newRef: ChunkRef) => void;
 }
 
 export function sha256(data: Buffer): string {
