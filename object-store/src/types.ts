@@ -26,12 +26,44 @@ export interface ChunkRef {
   len: number;
 }
 
+/**
+ * A physical location of an arbitrary byte-range request payload. Unlike a
+ * ChunkRef, it is addressed by a byte offset inside a segment file and may be
+ * any length. A byte-range request is spooled to disk and only renamed into a
+ * segment after the complete request has passed conflict validation.
+ */
+export interface ByteRef {
+  state: RefState;
+  seg: number;
+  /** byte offset inside seg-<id>.dat */
+  offset: number;
+  /** payload length in bytes */
+  len: number;
+  /** sha256 hex of the request payload */
+  sha: string;
+}
+
+/** One confirmed byte interval and the immutable request payload backing it. */
+export interface ByteRangeRec {
+  /** inclusive start offset in the logical object */
+  start: number;
+  /** exclusive end offset in the logical object */
+  end: number;
+  /** sha256 hex of the request payload */
+  sha: string;
+  ref: ByteRef;
+}
+
+export type SegmentKind = "chunk" | "blob";
+
 export interface UploadRec {
   uploadId: string;
   objectId: string;
   version: number;
   /** map: chunk index -> physical ref. Presence of an index means confirmed. */
   chunks: Map<number, ChunkRef>;
+  /** arbitrary byte-position writes confirmed by the byte-range API */
+  byteRanges: ByteRangeRec[];
   /** total object size in bytes, fixed when the upload is created */
   size: number;
   /** total chunk count for this object (ceil(size / CHUNK_SIZE)) */
@@ -89,5 +121,7 @@ export interface StoreStats {
   totalBytes: number;
   segmentBytes: number;
   manifestBytes: number;
+  /** bytes in transient spool files and other non-segment data files */
+  otherBytes: number;
   heldUnlinkedFiles: number;
 }

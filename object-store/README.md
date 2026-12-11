@@ -111,6 +111,76 @@ Content-Type: application/octet-stream
 - **原样重试**（字节完全相同）成功且幂等，返回 `duplicated: true`，进度与内容不变。
 - **重叠字节冲突**（同一索引内容不同）整次请求失败 `409`，已确认进度和已存内容保持原样。
 
+### 3a. 按字节位置续传（任意 byte-range）
+
+除固定分块接口外，服务端还提供字节位置范围写入，供按 `confirmedBytes` 精确续传的
+客户端使用。规范路径为：
+
+```
+PUT /uploads/:uploadId/bytes/:offset
+Content-Type: application/octet-stream
+<body: 从 offset 开始的连续字节>
+```
+
+也接受等价形式：
+
+- `PUT /uploads/:uploadId/bytes?offset=<n>`
+- `PUT /uploads/:uploadId/ranges/:offset`、`/byte-ranges/:offset`、`/content/:offset` 等别名
+- `PUT /uploads/:uploadId?offset=<n>`
+- `PUT /uploads/:uploadId` 携带 `Content-Range: bytes <start>-<end>/<size>`
+- 复用旧路径 `PUT /uploads/:uploadId/chunks/:index?offset=<n>`（或携带偏移头/超大 body）时，也会自动转入字节范围流式处理；不带偏移的旧 chunk 请求语义不变。
+
+响应 `200`：
+
+```json
+{
+  "uploadId": "u1",
+  "offset": 786317,
+  "start": 786317,
+  "end": 1572864,
+  "length": 786547,
+  "sha256": "...",
+  "duplicated": false,
+  "confirmedBytes": 1572864,
+  "confirmedOffset": 1572864,
+  "confirmedRanges": [{ "start": 0, "end": 1572864 }]
+}
+```
+
+语义与实现约束：
+
+- 一笔请求可从已确认 `256 KiB` 分块中间开始，跨过未确认空洞，并与后面的已确认块
+  重叠；服务端按逻辑字节区间合并所有已确认覆盖。
+- 请求体先**流式落盘到 `spool/`** 并计算 SHA-256，不在内存中拼接整个大请求；因此
+  三个并发 `48 MiB` 请求不会把三份 body 计入 RSS。
+- 完整接收后才在写锁内逐段比对所有重叠字节。即使只有最后一个字节冲突，也返回
+  `409`，删除该请求的暂存文件，不写入任何新的确认区间或清单。
+- 与已确认字节完全相同的重传（包括由多个区间拼成的同一逻辑字节）返回
+  `duplicated: true`，不重复落盘。
+- 校验通过后才把 spool 文件原子 rename 为 `segments/seg-<id>.dat`，fsync 目录、
+  打开段文件并原子持久化 manifest；响应成功后该区间才对重启后的查询可见。
+  强杀时未完成请求只留下会在启动时清空的 `spool/`，不会出现在恢复状态中。
+- 字节区间与原有 chunk 接口共享同一覆盖模型和冲突检查；混用时，旧分块客户端仍可
+  按原路径上传。所有字节覆盖完整后，`POST /complete` 会把字节区间物化回密集的
+  `256 KiB` chunk 布局并发布版本，后续下载、删除和 GC 路径不变。
+- `GET /uploads/:uploadId`（以及 `GET /uploads/:uploadId/bytes`）额外返回
+  `contiguousBytes` / `confirmedOffset`（精确连续前缀长度）和合并后的
+  `confirmedRanges`。
+
+`scripts/byte-range-stress.mjs` 提供独立验收脚本：
+
+```bash
+npm run build
+npm run stress:byte        # stress + crash
+node scripts/byte-range-stress.mjs stress
+node scripts/byte-range-stress.mjs crash
+```
+
+`stress` 会启动三个 `48 MiB` 并发字节请求，在三者均停在尾部时触发带种子数据的
+在线回收，再完成、发布和逐字节校验，并读取服务进程 `VmHWM`，断言峰值 RSS
+不超过 `128 MiB`。`crash` 验证一笔发布成功、两笔请求未发完时 SIGKILL，重启后
+只有完整确认/发布的写入可见。
+
 ### 4. 完成发布
 
 ```
@@ -185,5 +255,7 @@ GET /health  -> { "ok": true }
 | 回收中暂停下载 + 暂停 1MiB 上传仍完成，且 ≤24MiB | `reclaim > completes reclamation while ...` |
 | 回收后逐字节一致、续传并发布 | `reclaim` + `crash` |
 | 回收期间强杀重启，续传（含回收中新确认字节）、版本读取、删除状态 | `crash > hard kill during reclamation` |
+| 任意字节位置区间跨块/填洞/尾块重叠、末字节冲突整笔 409、相同字节幂等、新旧客户端混用 | `byte-range > byte-position resumable writes` |
+| 三笔 48 MiB 并发字节请求尾部暂停时 GC 完成、峰值 RSS ≤128 MiB；一成功两未发完后 SIGKILL 恢复 | `scripts/byte-range-stress.mjs`（`npm run stress:byte`） |
 
 故障夹具（下载挂起门控、GC 延迟、SIGKILL）详见 `tests/fixtures/README.md`。

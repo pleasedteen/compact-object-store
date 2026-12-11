@@ -81,6 +81,54 @@ export class StoreClient {
     return r;
   }
 
+  /**
+   * Put an arbitrary byte-position range. `style` exercises the supported route
+   * conventions: canonical path offset, query offset, root PUT with query, or
+   * standard Content-Range.
+   */
+  async putByteRange(
+    uploadId: string,
+    offset: number,
+    data: Buffer,
+    style: "path" | "query" | "root" | "content-range" = "path"
+  ) {
+    let urlPath = `/uploads/${uploadId}/bytes/${offset}`;
+    const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+    if (style === "query") {
+      urlPath = `/uploads/${uploadId}/bytes?offset=${offset}`;
+    } else if (style === "root") {
+      urlPath = `/uploads/${uploadId}?offset=${offset}`;
+    } else if (style === "content-range") {
+      urlPath = `/uploads/${uploadId}/bytes`;
+      headers["content-range"] = `bytes ${offset}-${offset + data.length - 1}/*`;
+    }
+    return this.request<{
+      offset: number;
+      start: number;
+      end: number;
+      length: number;
+      sha256: string;
+      duplicated: boolean;
+      confirmedBytes: number;
+      confirmedRanges: Array<{ start: number; end: number }>;
+    }>("PUT", urlPath, data, headers);
+  }
+
+  async byteStatus(uploadId: string) {
+    const r = await this.request<{
+      uploadId: string;
+      size: number;
+      confirmedBytes: number;
+      contiguousBytes: number;
+      confirmedRanges: Array<{ start: number; end: number }>;
+      confirmedByteRanges: Array<{ start: number; end: number }>;
+      confirmedByteCount: number;
+      complete: boolean;
+    }>("GET", `/uploads/${uploadId}/bytes`);
+    if (r.status !== 200) throw new Error(`byte status failed ${r.status}: ${r.raw.toString()}`);
+    return r.body;
+  }
+
   async complete(uploadId: string) {
     const r = await this.request<{ objectId: string; version: number; size: number }>(
       "POST",

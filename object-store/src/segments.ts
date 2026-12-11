@@ -2,16 +2,20 @@ import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as fssync from "node:fs";
 import path from "node:path";
-import { CHUNK_SIZE, CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT } from "./types.js";
+import { CHUNK_SIZE, CHUNKS_PER_SEGMENT, GC_CHUNKS_PER_SEGMENT, type SegmentKind } from "./types.js";
 
 interface OpenSeg {
   id: number;
   path: string;
   handle: FileHandle;
-  /** next free slot index */
+  /** next free slot index (chunk segments only) */
   allocCursor: number;
-  /** number of slots this segment can hold (16 for normal, 8 for GC-built) */
+  /** number of slots this segment can hold (10 for normal, 8 for GC-built) */
   capacity: number;
+  /** chunk-packed fixed slots or one arbitrary-length blob extent */
+  kind: SegmentKind;
+  /** current append offset for blob segments */
+  blobCursor: number;
   /** true once the directory entry has been removed; bytes still count while held */
   unlinked: boolean;
   /** number of in-flight readers/writers keeping this file alive */
@@ -39,7 +43,11 @@ export class SegmentManager {
   }
 
   /** Open an existing segment (after restart). */
-  async openExisting(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<void> {
+  async openExisting(
+    id: number,
+    options: { capacity?: number; kind?: SegmentKind } = {}
+  ): Promise<void> {
+    const kind = options.kind ?? "chunk";
     const p = this.segPath(id);
     const handle = await fs.open(p, "r+");
     const st = await handle.stat();
@@ -47,16 +55,22 @@ export class SegmentManager {
       id,
       path: p,
       handle,
-      allocCursor: Math.floor(st.size / CHUNK_SIZE),
-      capacity,
+      allocCursor: kind === "chunk" ? Math.floor(st.size / CHUNK_SIZE) : 0,
+      capacity: options.capacity ?? CHUNKS_PER_SEGMENT,
+      kind,
+      blobCursor: st.size,
       unlinked: false,
       holders: 0,
       length: st.size
     });
   }
 
-  /** Create a fresh segment. It grows densely as slots are written. */
-  async create(id: number, capacity = CHUNKS_PER_SEGMENT): Promise<OpenSeg> {
+  /** Create a fresh segment. Chunk segments grow densely as slots are written. */
+  async create(
+    id: number,
+    capacity = CHUNKS_PER_SEGMENT,
+    kind: SegmentKind = "chunk"
+  ): Promise<OpenSeg> {
     const p = this.segPath(id);
     const handle = await fs.open(p, "w+");
     const seg: OpenSeg = {
@@ -65,6 +79,8 @@ export class SegmentManager {
       handle,
       allocCursor: 0,
       capacity,
+      kind,
+      blobCursor: 0,
       unlinked: false,
       holders: 0,
       length: 0
@@ -82,6 +98,11 @@ export class SegmentManager {
     return this.create(id, GC_CHUNKS_PER_SEGMENT);
   }
 
+  /** Create a segment that holds one arbitrary-length byte-range extent. */
+  async addBlobSegment(id: number): Promise<OpenSeg> {
+    return this.create(id, Number.MAX_SAFE_INTEGER, "blob");
+  }
+
   get(id: number): OpenSeg {
     const s = this.segs.get(id);
     if (!s) throw new Error(`segment ${id} is not open`);
@@ -96,11 +117,11 @@ export class SegmentManager {
     return [...this.segs.keys()].sort((a, b) => a - b);
   }
 
-  /** Allocate a free slot from a linked, non-full segment. */
+  /** Allocate a free slot from a linked, non-full chunk segment. */
   allocate(): { seg: OpenSeg; slot: number } {
     let seg: OpenSeg | undefined;
     for (const s of this.segs.values()) {
-      if (!s.unlinked && s.allocCursor < s.capacity) {
+      if (s.kind === "chunk" && !s.unlinked && s.allocCursor < s.capacity) {
         seg = s;
         break;
       }
@@ -161,11 +182,25 @@ export class SegmentManager {
 
   /** Read from a segment the caller already holds (e.g. an open download). */
   async readHeld(seg: OpenSeg, slot: number, len: number): Promise<Buffer> {
+    return this.readAtOffset(seg, slot * CHUNK_SIZE, len);
+  }
+
+  /** Read an arbitrary byte range from a blob-backed byte-range request. */
+  async readByteAt(id: number, offset: number, len: number): Promise<Buffer> {
+    const seg = this.acquire(id);
+    try {
+      return await this.readAtOffset(seg, offset, len);
+    } finally {
+      this.release(id);
+    }
+  }
+
+  private async readAtOffset(seg: OpenSeg, offset: number, len: number): Promise<Buffer> {
     const buf = Buffer.allocUnsafe(len);
     let off = 0;
     while (off < len) {
-      const { bytesRead } = await seg.handle.read(buf, off, len - off, slot * CHUNK_SIZE + off);
-      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} slot ${slot}`);
+      const { bytesRead } = await seg.handle.read(buf, off, len - off, offset + off);
+      if (bytesRead === 0) throw new Error(`unexpected EOF in segment ${seg.id} at offset ${offset + off}`);
       off += bytesRead;
     }
     return buf;

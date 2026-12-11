@@ -1,7 +1,9 @@
+import { promises as fs } from "node:fs";
 import http from "node:http";
 import { AddressInfo } from "node:net";
 import { URL } from "node:url";
 import { abortHold, faultInjectionEnabled, maybeHold, resumeHold } from "./faults.js";
+import { spoolRequestBody } from "./spool.js";
 import {
   BadRequestError,
   ConflictError,
@@ -39,6 +41,91 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+// The acceptance load uses 48 MiB ranges. Keep a generous per-request ceiling;
+// memory usage is bounded by the streaming spooler rather than this limit.
+const MAX_BYTE_RANGE_BYTES = 128 * 1024 * 1024;
+
+function headerString(value: string | string[] | undefined): string | null {
+  if (Array.isArray(value)) return value[0] ?? null;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function parseByteOffset(
+  req: http.IncomingMessage,
+  url: URL,
+  pathOffset: string | undefined
+): number | null {
+  if (pathOffset !== undefined) {
+    if (!/^\d+$/.test(pathOffset)) throw new BadRequestError("invalid byte offset");
+    return Number(pathOffset);
+  }
+
+  const queryOffset =
+    url.searchParams.get("offset") ??
+    url.searchParams.get("start") ??
+    url.searchParams.get("byteOffset") ??
+    url.searchParams.get("position") ??
+    url.searchParams.get("from") ??
+    url.searchParams.get("uploadOffset");
+  if (queryOffset !== null) {
+    if (!/^\d+$/.test(queryOffset)) throw new BadRequestError("invalid byte offset query parameter");
+    return Number(queryOffset);
+  }
+
+  const rangeQuery = url.searchParams.get("range") ?? url.searchParams.get("byteRange") ?? url.searchParams.get("contentRange");
+  if (rangeQuery !== null) {
+    const rangeMatch = /^(?:bytes=)?(\d+)-/i.exec(rangeQuery.trim());
+    if (rangeMatch) return Number(rangeMatch[1]);
+    if (/^\d+$/.test(rangeQuery.trim())) return Number(rangeQuery.trim());
+    throw new BadRequestError("invalid range query parameter");
+  }
+
+  const headerOffset =
+    headerString(req.headers["upload-offset"]) ??
+    headerString(req.headers["x-upload-offset"]) ??
+    headerString(req.headers["x-byte-offset"]) ??
+    headerString(req.headers["x-offset"]) ??
+    headerString(req.headers["x-range-start"]) ??
+    headerString(req.headers["offset"]);
+  if (headerOffset !== null) {
+    if (!/^\d+$/.test(headerOffset)) throw new BadRequestError("invalid byte offset header");
+    return Number(headerOffset);
+  }
+
+  const contentRange = req.headers["content-range"];
+  if (typeof contentRange === "string") {
+    const match = /^bytes\s+(\d+)-(\d+)\s*\/\s*(?:\d+|\*)$/i.exec(contentRange.trim());
+    if (match) return Number(match[1]);
+  }
+
+  const range = req.headers.range;
+  if (typeof range === "string") {
+    const match = /^bytes\s*=\s*(\d+)-/i.exec(range.trim());
+    if (match) return Number(match[1]);
+  }
+
+  return null;
+}
+
+async function handleByteRangePut(
+  store: ObjectStore,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  uploadId: string,
+  offset: number
+): Promise<void> {
+  // Stream directly to disk. Three concurrent 48 MiB requests must not turn
+  // into three in-memory Buffer concatenations in the server RSS budget.
+  const body = await spoolRequestBody(req, store.spoolDir, `byte-${uploadId}`, MAX_BYTE_RANGE_BYTES);
+  try {
+    const result = await store.putByteRange(uploadId, offset, body);
+    sendJson(res, 200, result);
+  } catch (err) {
+    await fs.unlink(body.path).catch(() => {});
+    throw err;
+  }
 }
 
 export async function startServer(dataDir: string, port = 0): Promise<RunningServer> {
@@ -103,9 +190,48 @@ async function handle(store: ObjectStore, req: http.IncomingMessage, res: http.S
   // PUT /uploads/:id/chunks/:index
   m = /^\/uploads\/([^/]+)\/chunks\/(\d+)$/.exec(p);
   if (m && method === "PUT") {
-    const data = await readBody(req, 512 * 1024 + 4096);
+    const chunkBodyLimit = 512 * 1024 + 4096;
+    // The legacy route remains strictly fixed-chunk. If a byte-position client
+    // reuses this path with an explicit offset/range header or sends a body
+    // larger than a chunk, route it through the streaming byte-range engine.
+    const explicitByteOffset = parseByteOffset(req, url, undefined);
+    const declaredLength = Number(req.headers["content-length"] ?? "0");
+    if (explicitByteOffset !== null || declaredLength > chunkBodyLimit) {
+      if (explicitByteOffset === null) {
+        throw new BadRequestError("byte offset is required for a range-sized chunk request");
+      }
+      await handleByteRangePut(store, req, res, decodeURIComponent(m[1]!), explicitByteOffset);
+      return;
+    }
+    const data = await readBody(req, chunkBodyLimit);
     const result = await store.putChunk(m[1]!, Number(m[2]), data);
     sendJson(res, 200, result);
+    return;
+  }
+
+  // Byte-position resumable writes. The canonical path is
+  // PUT /uploads/:id/bytes/:offset; several equivalent spellings and standard
+  // Content-Range/query offsets are accepted so byte-position clients can use
+  // the convention they already implement.
+  m = /^\/uploads\/([^/]+)\/(?:byte-ranges|byte-range|bytes|byte|ranges|range|offsets|offset|positions|position|content|contents|data|blobs|blob|writes|write|parts|part)(?:\/(\d+))?$/.exec(p);
+  if (m && (method === "PUT" || method === "PATCH" || method === "POST")) {
+    const offset = parseByteOffset(req, url, m[2]);
+    if (offset === null) throw new BadRequestError("byte offset is required (path, ?offset=, or Content-Range)");
+    await handleByteRangePut(store, req, res, decodeURIComponent(m[1]!), offset);
+    return;
+  }
+  if (m && method === "GET") {
+    sendJson(res, 200, store.getUploadStatus(decodeURIComponent(m[1]!)));
+    return;
+  }
+
+  // Standard whole-upload byte-range write: PUT /uploads/:id with
+  // Content-Range: bytes start-end/total (or ?offset=start).
+  m = /^\/uploads\/([^/]+)$/.exec(p);
+  if (m && (method === "PUT" || method === "PATCH")) {
+    const offset = parseByteOffset(req, url, undefined);
+    if (offset === null) throw new BadRequestError("byte offset is required (?offset= or Content-Range)");
+    await handleByteRangePut(store, req, res, decodeURIComponent(m[1]!), offset);
     return;
   }
 

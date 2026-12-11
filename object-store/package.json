@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:data": "node scripts/generate-fixture-data.mjs",
     "check:e2e": "node scripts/e2e-check.mjs",
+    "stress:byte": "node scripts/byte-range-stress.mjs all",
     "clean": "rm -rf dist data"
   },
   "devDependencies": {

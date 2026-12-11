@@ -58,7 +58,8 @@ export class Manifest {
         size: u.size,
         totalChunks: u.totalChunks,
         createdAt: u.createdAt,
-        chunks: [...u.chunks.entries()].sort((a, b) => a[0] - b[0])
+        chunks: [...u.chunks.entries()].sort((a, b) => a[0] - b[0]),
+        byteRanges: u.byteRanges
       })),
       versions: [...versions.values()],
       deletions: [...deletions.entries()].map(([key, deletedAt]) => {
@@ -83,7 +84,9 @@ export class Manifest {
         size: u.size,
         totalChunks: u.totalChunks,
         createdAt: u.createdAt,
-        chunks: new Map(u.chunks)
+        chunks: new Map(u.chunks),
+        // Manifests written before byte-range support have no field.
+        byteRanges: Array.isArray(u.byteRanges) ? u.byteRanges : []
       });
     }
     const versions = new Map<string, VersionRec>();
